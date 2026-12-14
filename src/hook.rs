@@ -241,21 +241,45 @@ Se os próximos dois já estão decididos, isso é um script e não N chamadas -
     )
 }
 
+/// Normalizes a working directory to its git repository root (when inside a
+/// repo) so burst tracking persists across subdirectory changes.
+fn repo_root(workdir: &str) -> String {
+    if workdir.is_empty() {
+        return String::new();
+    }
+    let mut cur = std::path::Path::new(workdir);
+    for _ in 0..16 {
+        if cur.join(".git").exists() {
+            return cur.display().to_string();
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    workdir.to_string()
+}
+
 /// `None` = nada a dizer, que é o caso da esmagadora maioria das chamadas.
 pub fn claude_post(entrada: &str) -> Option<String> {
+    claude_post_with_dir(entrada, &dir_estado())
+}
+
+fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
     if v.get("tool_name")?.as_str()? != "Bash" {
         return None;
     }
     let cmd = v.get("tool_input")?.get("command")?.as_str()?;
     let sessao = v.get("session_id").and_then(|s| s.as_str()).unwrap_or("sem-sessao");
-    let workdir = v.get("cwd").and_then(|c| c.as_str()).unwrap_or("").to_string();
+    let raw_workdir = v.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
+    let workdir = repo_root(raw_workdir);
     let verbo = verbo_de(cmd);
     if verbo.is_empty() {
         return None;
     }
 
-    let dir = dir_estado();
+    let dir = dir.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
     // Nome derivado da sessão, sem separador de caminho: session_id vem do
     // host e não é dado nosso para confiar como nome de arquivo.
@@ -551,5 +575,35 @@ mod tests {
         assert!(claude_("nao é json").is_none());
         assert!(claude_("{}").is_none());
         assert!(claude_(&payload("Bash", "   ")).is_none());
+    }
+
+    #[test]
+    fn rajada_agrupa_subdiretorios_do_mesmo_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bursts = tmp.path().join("bursts");
+        let repo = tmp.path().join("repo");
+        let sub_a = repo.join("src");
+        let sub_b = repo.join("tests");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        let ev = |wd: &std::path::Path| {
+            serde_json::json!({
+                "session_id": "sub-burst",
+                "cwd": wd.display().to_string(),
+                "tool_name": "Bash",
+                "tool_input": { "command": "codemode exec -- 'git status'" }
+            })
+            .to_string()
+        };
+        for _ in 0..2 {
+            assert!(claude_post_with_dir(&ev(&sub_a), &bursts).is_none());
+        }
+        for _ in 0..2 {
+            assert!(claude_post_with_dir(&ev(&sub_b), &bursts).is_none());
+        }
+        let aviso = claude_post_with_dir(&ev(&repo), &bursts).unwrap();
+        assert!(aviso.contains("PostToolUse"), "{aviso}");
     }
 }

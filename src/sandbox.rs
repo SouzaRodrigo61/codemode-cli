@@ -175,12 +175,21 @@ impl Sandbox {
         if let Some(pronto) = self.cache.busca(input) {
             return Ok(pronto);
         }
-        let resolvido = self.resolve_sem_cache(input)?;
+        let resolvido = self.resolve_sem_cache(&self.root, input)?;
         self.cache.guarda(input, &resolvido);
         Ok(resolvido)
     }
 
-    fn resolve_sem_cache(&self, input: &str) -> Result<PathBuf, String> {
+    /// Resolve `input` relative to `base` (when relative), still confined to
+    /// the sandbox roots.
+    pub fn resolve_in(&self, base: &Path, input: &str) -> Result<PathBuf, String> {
+        if base == self.root {
+            return self.resolve(input);
+        }
+        self.resolve_sem_cache(base, input)
+    }
+
+    fn resolve_sem_cache(&self, base: &Path, input: &str) -> Result<PathBuf, String> {
         // `@nome` e `@nome/resto` viram o caminho absoluto da raiz nomeada
         // antes de qualquer outra coisa. Nome desconhecido é erro alto, não
         // um caminho relativo esquisito que falharia três passos depois.
@@ -206,7 +215,7 @@ impl Sandbox {
         let candidate = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            self.root.join(p)
+            base.join(p)
         };
         let normalized = Self::normalize_lexical(&candidate);
 
