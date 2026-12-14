@@ -96,24 +96,39 @@ if [ "$found_any" = false ]; then
   info "still installed and usable, just not auto-wired anywhere"
 fi
 
-say "4/4 — wiring the shell hooks (Claude Code)"
+say "4/4 — wiring the shell hooks (detected hosts)"
 # O binário faz a edição, não este script: mexer em JSON de terceiro em
 # bash exigiria `jq`, que não está garantido em máquina nenhuma. Aqui só
 # se decide SE roda -- e o passo é o único do instalador que muda como
 # toda chamada de shell do host se comporta, então tem porta de saída.
-CLAUDE_DIR="$CONTEXT_ROOT/.claude"
 if [ -n "${CODEMODE_NO_HOOKS:-}" ]; then
   info "CODEMODE_NO_HOOKS set — skipped"
-elif [ ! -d "$CLAUDE_DIR" ]; then
-  info "Claude Code not detected (no $CLAUDE_DIR), skipped"
 else
-  # Sem --wrap de propósito: encadeamento é escolha da máquina, e reinstalar
-  # preserva o que já estiver configurado lá.
-  "$INSTALL_DIR/codemode" hooks install claude --settings "$CLAUDE_DIR/settings.json" \
-    | while IFS= read -r line; do ok "$line"; done
-  info "every Bash call now routes through \`codemode exec\` (rtk filter, denylist,"
-  info "output cap, telemetry) and a burst of 5+ commands gets one reminder"
-  info "undo with: codemode hooks uninstall claude"
+  HOOK_TARGETS=(
+    "Claude Code|claude|$CONTEXT_ROOT/.claude|$CONTEXT_ROOT/.claude/settings.json"
+    "Codex|codex|$CONTEXT_ROOT/.codex|$CONTEXT_ROOT/.codex/hooks.json"
+    "Grok Build|grok|$CONTEXT_ROOT/.grok|$CONTEXT_ROOT/.grok/settings.json"
+    "Antigravity CLI|agy|$CONTEXT_ROOT/.gemini/config|$CONTEXT_ROOT/.gemini/config/hooks.json"
+    "OpenCode|opencode|$CONTEXT_ROOT/.config/opencode|$CONTEXT_ROOT/.config/opencode/plugins/codemode.js"
+  )
+  wired_hooks=false
+  for entry in "${HOOK_TARGETS[@]}"; do
+    hname="${entry%%|*}"; rest="${entry#*|}"
+    hhost="${rest%%|*}"; rest="${rest#*|}"
+    hdir="${rest%%|*}"
+    hcfg="${rest#*|}"
+    if [ ! -d "$hdir" ]; then
+      info "$hname hooks — not detected (no $hdir), skipped"
+      continue
+    fi
+    wired_hooks=true
+    "$INSTALL_DIR/codemode" hooks install "$hhost" --settings "$hcfg" \
+      | while IFS= read -r line; do ok "$hname: $line"; done
+  done
+  if [ "$wired_hooks" = true ]; then
+    info "shell calls now route through \`codemode exec\` (rtk filter, denylist, output cap, telemetry)"
+    info "undo with: codemode hooks uninstall <claude|codex|grok|agy|opencode>"
+  fi
 fi
 
 echo

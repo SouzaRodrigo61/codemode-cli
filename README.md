@@ -170,6 +170,29 @@ because editing someone else's JSON from bash would need `jq`, which is not
 guaranteed anywhere. Re-running is idempotent, never duplicates, keeps a
 timestamped backup, and preserves a `--wrap` you configured earlier.
 
+### Antigravity CLI (`agy`)
+
+`codemode hooks install agy` writes a `codemode` entry into
+`~/.gemini/config/hooks.json` (the agy `settings.json` does not load hooks;
+`codemode hooks uninstall agy` removes only that entry, other hooks in the
+file are never touched). The hook is `codemode hook agy`, a `PreToolUse`
+on `run_command`.
+
+It is deliberately narrower than the Claude hook. agy's `run_command` runs
+in **PowerShell** on Windows (measured: `$PSVersionTable` expanded, `$0` did
+not), while `exec` runs a compound line through `sh -c`. Rewriting
+PowerShell syntax into that would break the command silently. So the hook
+only rewrites `<known program> <plain args>` (git, cargo, npm, rg, xmake,
+python, …; no quotes, `$`, backtick, comma, `@`, `\`, pipe or redirect) into
+`codemode exec -- git status`, which runs as direct argv with no shell.
+Everything else — cmdlets, aliases such as `ls`/`curl`, pipes, daemons,
+anything the denylist matches, anything already routed — is answered with
+`{"decision":"allow"}`, which in agy delegates to its own permission policy
+(it never auto-approves, unlike Claude's `allow`).
+
+Differences from the Claude host: no `--wrap`, and no burst advice, because
+agy's `PostToolUse` only accepts `{}` and has nowhere to inject context.
+
 **A host accepts exactly one rewrite per call.** Two hooks that both
 answer with an `updatedInput` do not compose — the last one to answer
 erases the other, and which one that is, is a race. So chaining a second
