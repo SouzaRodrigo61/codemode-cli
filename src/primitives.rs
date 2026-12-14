@@ -279,6 +279,67 @@ fn read_file_faixa(
     Ok(out)
 }
 
+fn read_file_result_map(res: Result<String, Box<EvalAltResult>>) -> Map {
+    let mut m = Map::new();
+    match res {
+        Ok(content) => {
+            m.insert("ok".into(), true.into());
+            m.insert("content".into(), content.into());
+            m.insert("error".into(), String::new().into());
+        }
+        Err(e) => {
+            m.insert("ok".into(), false.into());
+            m.insert("content".into(), String::new().into());
+            m.insert("error".into(), e.to_string().into());
+        }
+    }
+    m
+}
+
+fn read_file_opt_impl(sandbox: &Sandbox, path: &str) -> Map {
+    read_file_result_map(read_file_impl(sandbox, path))
+}
+
+fn read_files_safe_impl(sandbox: &Sandbox, caminhos: Array) -> Map {
+    let lista: Vec<String> = caminhos.iter().map(|c| c.to_string()).collect();
+    if lista.is_empty() {
+        return Map::new();
+    }
+    const MINIMO_PARA_PARALELIZAR: usize = 400;
+    if lista.len() < MINIMO_PARA_PARALELIZAR {
+        let mut mapa = Map::new();
+        for c in lista {
+            mapa.insert(c.as_str().into(), read_file_opt_impl(sandbox, &c).into());
+        }
+        return mapa;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(lista.len());
+    let chunk = lista.len().div_ceil(n_threads);
+    let mut mapa = Map::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = lista
+            .chunks(chunk)
+            .map(|fatia| {
+                s.spawn(move || {
+                    fatia
+                        .iter()
+                        .map(|c| (c.as_str(), read_file_opt_impl(sandbox, c)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            for (c, entry) in h.join().unwrap() {
+                mapa.insert(c.into(), entry.into());
+            }
+        }
+    });
+    mapa
+}
+
 /// `read_files(lista)` / `read_files(lista, #{lines: "i-j"})` -- le a lista
 /// inteira em paralelo e devolve um mapa caminho -> conteudo.
 ///
@@ -3116,6 +3177,20 @@ pub fn register(engine: &mut Engine, sandbox: Sandbox, allow_hosts: Vec<String>,
     engine.register_fn("read_file", move |path: &str| -> Result<String, Box<EvalAltResult>> {
         bump(&ct, "read_file");
         read_file_impl(&sb, path)
+    });
+
+    let sb = sandbox.clone();
+    let ct = counter.clone();
+    engine.register_fn("read_file_opt", move |path: &str| -> Map {
+        bump(&ct, "read_file_opt");
+        read_file_opt_impl(&sb, path)
+    });
+
+    let sb = sandbox.clone();
+    let ct = counter.clone();
+    engine.register_fn("read_files_safe", move |caminhos: Array| -> Map {
+        bump_n(&ct, "read_files_safe", caminhos.len() as u64);
+        read_files_safe_impl(&sb, caminhos)
     });
 
     // `read_files(lista)` e `read_files(lista, #{lines: "i-j"})` -- leitura em

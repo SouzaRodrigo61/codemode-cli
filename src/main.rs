@@ -667,13 +667,24 @@ fn run(script_arg: &str, workdir: &Path, opts: RunOpts, script_args: Vec<String>
                 let token = token.to_string();
                 if let Some(msg) = token.strip_prefix("denylist:") {
                     eprintln!("codemode: {msg}");
-                    print_sink(&sink, max_context);
+                    emit_failure_context(&counter, &e);
+                    if json {
+                        imprime_json(&counter, &sink, 1, started, max_context);
+                    } else {
+                        print_sink(&sink, max_context);
+                    }
                     record_run(&meta, &counter, &sink, 1, started);
                     return Ok(1);
                 }
                 eprintln!(
                     "codemode: script abortado -- estourou o limite (timeout={timeout_secs}s, vm-idle={vm_idle}s)"
                 );
+                emit_failure_context(&counter, &e);
+                if json {
+                    imprime_json(&counter, &sink, 124, started, max_context);
+                } else {
+                    print_sink(&sink, max_context);
+                }
                 record_run(&meta, &counter, &sink, 124, started);
                 return Ok(124);
             }
@@ -684,6 +695,7 @@ fn run(script_arg: &str, workdir: &Path, opts: RunOpts, script_args: Vec<String>
             for hint in preflight::foreign_idiom_hints(&source) {
                 eprintln!("codemode: dica: {hint}");
             }
+            emit_failure_context(&counter, &e);
             if json {
                 imprime_json(&counter, &sink, 1, started, max_context);
             } else {
@@ -962,6 +974,45 @@ fn detect_host_sandbox() -> Option<String> {
         }
     }
     None
+}
+
+fn is_mutating_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file"
+            | "write_file_force"
+            | "append_file"
+            | "edit_file"
+            | "replace_all_in_glob"
+            | "run_shell"
+            | "run_shell_full"
+            | "run_shell_confirmed"
+            | "parallel_shell"
+    )
+}
+
+fn emit_failure_context(counter: &primitives::Counter, e: &rhai::EvalAltResult) {
+    let prims = counter.lock().map(|m| m.clone()).unwrap_or_default();
+    let prim_total: u64 = prims.values().sum();
+    if prim_total == 0 {
+        return;
+    }
+    let line = e
+        .position()
+        .line()
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let mutating = prims.keys().any(|k| is_mutating_primitive(k));
+    let breakdown: String = prims
+        .iter()
+        .map(|(k, v)| format!("{k}x{v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let msg = e.to_string();
+    let failing = msg.lines().next().unwrap_or(&msg);
+    eprintln!(
+        "codemode: failure context: line={line}, prim_total={prim_total} [{breakdown}], mutating={mutating}, failing={failing}"
+    );
 }
 
 fn print_sink(sink: &primitives::SharedSink, max_context: usize) {
