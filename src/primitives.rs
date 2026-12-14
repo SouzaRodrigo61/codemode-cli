@@ -620,6 +620,64 @@ fn filter_cargo_build_output(raw: &str) -> String {
     out
 }
 
+fn is_build_progress_line(trimmed: &str) -> bool {
+    if trimmed.contains("error:") || trimmed.contains("warning:") || trimmed.contains("FAILED") {
+        return false;
+    }
+    // xmake: `[ 93%]: compiling.release ...` or `[100%]: build ok!`
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            let inside = trimmed[1..end].trim();
+            if inside.ends_with('%')
+                || inside.split_once('/').is_some_and(|(a, b)| {
+                    a.trim().chars().all(|c| c.is_ascii_digit())
+                        && b.trim().chars().all(|c| c.is_ascii_digit())
+                })
+            {
+                return true;
+            }
+        }
+    }
+    trimmed.starts_with("compiling.")
+        || trimmed.starts_with("linking.")
+        || trimmed.starts_with("generating.")
+        || trimmed.starts_with("archiving.")
+        || trimmed.starts_with("-- Configuring done")
+        || trimmed.starts_with("-- Generating done")
+        || trimmed.starts_with("-- Build files have been written")
+}
+
+fn filter_build_progress(raw: &str, success: bool) -> String {
+    let mut kept = Vec::new();
+    let mut saw_build_ok = false;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.contains("build ok") {
+            saw_build_ok = true;
+            if success {
+                continue;
+            }
+        }
+        if is_build_progress_line(trimmed) {
+            continue;
+        }
+        kept.push(line);
+    }
+    if kept.iter().all(|l| l.trim().is_empty()) {
+        if success {
+            return if saw_build_ok { "build ok\n".to_string() } else { "ok\n".to_string() };
+        }
+        return raw.to_string();
+    }
+    let mut out = kept.join("\n");
+    if success && saw_build_ok {
+        out.push_str("\nbuild ok\n");
+    } else if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn cap_lines(raw: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = raw.lines().collect();
     if lines.len() <= max_lines {
@@ -986,6 +1044,31 @@ fn try_in_process_filter_in(
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
             let filtered = rtk::filters::make_output(&combined);
             if !output.status.success() {
+                return Some(Err(falha_de_shell(
+                    &words.join(" "),
+                    output.status.code().unwrap_or(-1),
+                    &filtered,
+                )));
+            }
+            Some(Ok(filtered))
+        }
+        [tool, rest @ ..] if matches!(tool.as_str(), "xmake" | "cmake" | "ninja") => {
+            let output = {
+                let mut c = Command::new(tool.as_str());
+                c.args(rest).current_dir(cwd);
+                for (k, v) in envs { c.env(k, v); }
+                exec_com_deadline(c, sandbox.cmd_timeout, tool.as_str())
+            };
+            let output = match output {
+                Ok(o) => o,
+                Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn {tool}: {e}")))),
+            };
+            let mut combined = String::new();
+            combined.push_str(&String::from_utf8_lossy(&output.stdout));
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            let ok = output.status.success();
+            let filtered = filter_build_progress(&combined, ok);
+            if !ok {
                 return Some(Err(falha_de_shell(
                     &words.join(" "),
                     output.status.code().unwrap_or(-1),
@@ -1632,6 +1715,184 @@ fn unwrap_shell_cmd(
     unwrap_shell_words(words, cur_cwd)
 }
 
+enum ChainStep {
+    Cd(std::path::PathBuf),
+    Export(Vec<(String, String)>),
+    Cmd(UnwrappedShell),
+}
+
+fn split_and_and_all(cmd: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut rest = cmd.trim();
+    while let Some((left, right)) = split_first_and_and(rest) {
+        let l = left.trim();
+        if l.is_empty() {
+            return None;
+        }
+        parts.push(l);
+        rest = right.trim();
+    }
+    if parts.is_empty() || rest.is_empty() {
+        return None;
+    }
+    parts.push(rest);
+    Some(parts)
+}
+
+fn parse_and_and_chain(
+    cmd: &str,
+    sandbox: &Sandbox,
+    initial_cwd: Option<&Path>,
+) -> Option<Vec<ChainStep>> {
+    let segs = split_and_and_all(cmd)?;
+    let mut steps = Vec::with_capacity(segs.len());
+    let mut cur_cwd = initial_cwd.unwrap_or(&sandbox.root).to_path_buf();
+
+    for seg in segs {
+        if SHELL_METACHARS.iter().any(|c| seg.contains(*c)) {
+            return None;
+        }
+        let words = shell_words::split(seg).ok().filter(|w| !w.is_empty())?;
+        if words[0] == "cd" {
+            if words.len() != 2 || words[1] == "-" || words[1].starts_with('-') {
+                return None;
+            }
+            let resolved = sandbox.resolve_in(&cur_cwd, &words[1]).ok()?;
+            if !resolved.is_dir() {
+                return None;
+            }
+            cur_cwd = resolved.clone();
+            steps.push(ChainStep::Cd(resolved));
+            continue;
+        }
+        if words[0] == "export" {
+            if words.len() < 2 {
+                return None;
+            }
+            let mut pairs = Vec::with_capacity(words.len() - 1);
+            for w in &words[1..] {
+                let (k, v) = split_env_assign(w)?;
+                pairs.push((k.to_string(), v.to_string()));
+            }
+            steps.push(ChainStep::Export(pairs));
+            continue;
+        }
+        // Reject other state builtins that mutate the shared shell.
+        if matches!(
+            words[0].as_str(),
+            "source" | "." | "alias" | "unalias" | "set" | "unset" | "shift" | "pushd" | "popd"
+                | "umask" | "ulimit" | "trap" | "exec"
+        ) {
+            return None;
+        }
+        let u = unwrap_shell_words(words, Some(cur_cwd.clone()))?;
+        steps.push(ChainStep::Cmd(u));
+    }
+    Some(steps)
+}
+
+fn run_unwrapped_step(
+    u: &UnwrappedShell,
+    sandbox: &Sandbox,
+    cwd: &Path,
+    extra_envs: &[(String, String)],
+    raw_label: &str,
+) -> Result<(String, i32), String> {
+    let mut envs = extra_envs.to_vec();
+    envs.extend(u.envs.iter().cloned());
+
+    if !sandbox.dry && envs.is_empty() {
+        if let Some(res) = try_comando_nativo_in(&u.words, sandbox, cwd) {
+            match res {
+                Ok(s) => return Ok((s, 0)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("exit ") {
+                        return Ok((String::new(), 1));
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+    }
+    if !sandbox.dry {
+        if let Some(res) = try_in_process_filter_in(&u.words, sandbox, cwd, &envs) {
+            match res {
+                Ok(s) => return Ok((s, 0)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    return Ok((msg, 1));
+                }
+            }
+        }
+    }
+
+    let routed = (u.had_rtk || RTK_WORTH_ROUTING.contains(&u.words[0].as_str()))
+        && !grep_shape_rtk_would_passthrough(&u.words)
+        && !saida_ja_e_minima(&u.words);
+    let t = sandbox.cmd_timeout;
+    let direto = || {
+        let mut c = Command::new(&u.words[0]);
+        c.args(&u.words[1..]).current_dir(cwd);
+        for (k, v) in &envs {
+            c.env(k, v);
+        }
+        exec_com_deadline(c, t, raw_label)
+    };
+    let output = if routed {
+        let mut c = Command::new("rtk");
+        c.args(&u.words).current_dir(cwd);
+        for (k, v) in &envs {
+            c.env(k, v);
+        }
+        match exec_com_deadline(c, t, raw_label) {
+            Ok(o) => Ok(o),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => direto(),
+            Err(e) => Err(e),
+        }
+    } else {
+        match direto() {
+            Ok(o) => Ok(o),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(u.words.join(" ")).current_dir(cwd);
+                for (k, v) in &envs {
+                    c.env(k, v);
+                }
+                exec_com_deadline(c, t, raw_label)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    .map_err(|e| format!("{e}"))?;
+    Ok(colhe(output))
+}
+
+fn run_and_and_chain(
+    steps: Vec<ChainStep>,
+    sandbox: &Sandbox,
+    initial_cwd: &Path,
+    raw_label: &str,
+) -> Result<(String, i32), String> {
+    let mut cur_cwd = initial_cwd.to_path_buf();
+    let mut cur_envs: Vec<(String, String)> = Vec::new();
+    let mut combined = String::new();
+    for step in steps {
+        match step {
+            ChainStep::Cd(d) => cur_cwd = d,
+            ChainStep::Export(pairs) => cur_envs.extend(pairs),
+            ChainStep::Cmd(u) => {
+                let (out, code) = run_unwrapped_step(&u, sandbox, &cur_cwd, &cur_envs, raw_label)?;
+                combined.push_str(&out);
+                if code != 0 {
+                    return Ok((combined, code));
+                }
+            }
+        }
+    }
+    Ok((combined, 0))
+}
+
 fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path>) -> Result<String, Box<EvalAltResult>> {
     let _em_voo = marca_em_voo("run_shell", cmd);
     conta_verbo(cmd);
@@ -1696,6 +1957,17 @@ fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path
     }
 
     let unwrapped = unwrap_shell_cmd(cmd, sandbox, cwd);
+    if unwrapped.is_none() {
+        if let Some(steps) = parse_and_and_chain(cmd, sandbox, cwd) {
+            let base = cwd.unwrap_or(&sandbox.root);
+            let (out, code) = run_and_and_chain(steps, sandbox, base, cmd)
+                .map_err(|e| to_err(format!("run_shell: {e}")))?;
+            if code != 0 {
+                return Err(falha_de_shell(cmd, code, &out));
+            }
+            return Ok(out);
+        }
+    }
     let effective_cwd: &Path = unwrapped
         .as_ref()
         .and_then(|u| u.cwd.as_deref())
@@ -1705,7 +1977,7 @@ fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path
     // Antes de qualquer spawn: o comando trivial resolvido aqui dentro custa
     // 0,02ms contra 1,5-8,5ms de processo (#29). So a forma exata entra.
     if let Some(u) = &unwrapped {
-        if !sandbox.dry && u.envs.is_empty() && !u.had_rtk {
+        if !sandbox.dry && u.envs.is_empty() {
             if let Some(resultado) = try_comando_nativo_in(&u.words, sandbox, effective_cwd) {
                 return resultado;
             }
@@ -1887,7 +2159,7 @@ pub fn exec_one(sandbox: &Sandbox, argv: &[String], confirm: bool) -> Result<(St
     // `run_shell` roteado paga codemode -> rtk -> alvo (três processos); o
     // filtro em processo derruba isso para um.
     let atalho: Option<Result<String, Box<EvalAltResult>>> = unwrapped.as_ref().and_then(|u| {
-        if u.envs.is_empty() && !u.had_rtk {
+        if u.envs.is_empty() {
             if let Some(res) = try_comando_nativo_in(&u.words, sandbox, effective_cwd) {
                 return Some(res);
             }
@@ -1909,6 +2181,10 @@ pub fn exec_one(sandbox: &Sandbox, argv: &[String], confirm: bool) -> Result<(St
     };
     let Some(ref u) = unwrapped else {
         if uma_linha {
+            if let Some(steps) = parse_and_and_chain(&argv[0], sandbox, None) {
+                return run_and_and_chain(steps, sandbox, &sandbox.root, &linha)
+                    .map_err(|e| format!("exec: {e}"));
+            }
             let output = sh_fallback(&argv[0]).map_err(|e| format!("exec: {e}"))?;
             return Ok(colhe(output));
         }
@@ -3292,5 +3568,51 @@ mod tests {
         let out = filter_cargo_build_output(raw);
         assert!(!out.contains("Compiling"));
         assert!(out.contains("Finished"));
+    }
+
+    #[test]
+    fn parse_and_and_chain_strips_rtk_per_segment_and_short_circuits() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sb = Sandbox::new(dir.path()).unwrap();
+
+        let steps = parse_and_and_chain(
+            "cd sub && rtk echo one && rtk echo two",
+            &sb,
+            None,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 3);
+        let (out, code) = run_and_and_chain(steps, &sb, &sb.root, "test").unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out, "one\ntwo\n");
+
+        // Short-circuits on non-zero exit
+        let steps_fail = parse_and_and_chain(
+            "rtk echo before && false && rtk echo after",
+            &sb,
+            None,
+        )
+        .unwrap();
+        let (out_fail, code_fail) = run_and_and_chain(steps_fail, &sb, &sb.root, "test").unwrap();
+        assert_ne!(code_fail, 0);
+        assert!(out_fail.contains("before"));
+        assert!(!out_fail.contains("after"));
+    }
+
+    #[test]
+    fn filter_build_progress_collapses_xmake_noise_and_keeps_failures() {
+        let ok_raw = "[ 45%]: compiling.release src/a.cpp\n[ 93%]: compiling.release src/b.cpp\n[100%]: linking.release app\n[100%]: build ok!\n";
+        let ok_out = filter_build_progress(ok_raw, true);
+        assert!(!ok_out.contains("compiling.release"));
+        assert!(!ok_out.contains("linking.release"));
+        assert_eq!(ok_out, "build ok\n");
+
+        let fail_raw = "[ 50%]: compiling.release src/a.cpp\nsrc/a.cpp:12:5: error: undeclared identifier\nFAILED: test_suite expected 1 got 2\n";
+        let fail_out = filter_build_progress(fail_raw, false);
+        assert!(!fail_out.contains("[ 50%]:"));
+        assert!(fail_out.contains("error: undeclared identifier"));
+        assert!(fail_out.contains("FAILED: test_suite expected 1 got 2"));
     }
 }
