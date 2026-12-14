@@ -66,12 +66,8 @@ fn cabeca(prefixo: &str) -> Option<String> {
 /// apaga o outro. Quem quiser encadear outro roteador (um compressor de
 /// saída, por exemplo) passa ele aqui e a ordem deixa de ser sorteio.
 /// codemode não sabe o que é o programa embrulhado, e é de propósito.
-pub fn claude(entrada: &str, wrap: Option<&str>) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
-    if v.get("tool_name")?.as_str()? != "Bash" {
-        return None;
-    }
-    let cmd = v.get("tool_input")?.get("command")?.as_str()?.trim();
+fn rewrite_bash_cmd(cmd: &str, wrap: Option<&str>) -> Option<String> {
+    let cmd = cmd.trim();
     if cmd.is_empty() {
         return None;
     }
@@ -82,16 +78,6 @@ pub fn claude(entrada: &str, wrap: Option<&str>) -> Option<String> {
         return None;
     }
     if denylist::check(cmd).is_some() {
-        return None;
-    }
-    // Tarefa de fundo não tem timeout do host e pode viver horas. O
-    // `exec` mataria em --cmd-timeout e, pior, só devolve a saída no
-    // fim: um servidor de dev ou um `tail -f` nunca responderia nada.
-    if v.get("tool_input")
-        .and_then(|t| t.get("run_in_background"))
-        .and_then(|b| b.as_bool())
-        == Some(true)
-    {
         return None;
     }
     if e_so_builtin_de_estado(cmd) {
@@ -105,18 +91,169 @@ pub fn claude(entrada: &str, wrap: Option<&str>) -> Option<String> {
             return None;
         }
     }
-    let reescrito = match wrap {
+    Some(match wrap {
         Some(w) => format!("{w} codemode exec -- {}", aspas(cmd)),
         None => format!("codemode exec -- {}", aspas(cmd)),
-    };
+    })
+}
+
+fn pre_tool_use_response(updated_input: serde_json::Value) -> String {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": "codemode auto-rewrite (rtk in-process + telemetria)",
+            "updatedInput": updated_input
+        }
+    })
+    .to_string()
+}
+
+pub fn claude(entrada: &str, wrap: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    if v.get("tool_name")?.as_str()? != "Bash" {
+        return None;
+    }
+    // Tarefa de fundo não tem timeout do host e pode viver horas. O
+    // `exec` mataria em --cmd-timeout e, pior, só devolve a saída no
+    // fim: um servidor de dev ou um `tail -f` nunca responderia nada.
+    if v.get("tool_input")
+        .and_then(|t| t.get("run_in_background"))
+        .and_then(|b| b.as_bool())
+        == Some(true)
+    {
+        return None;
+    }
+    let cmd = v.get("tool_input")?.get("command")?.as_str()?;
+    let reescrito = rewrite_bash_cmd(cmd, wrap)?;
+    Some(pre_tool_use_response(serde_json::json!({ "command": reescrito })))
+}
+
+fn merged_tool_input_rewrite(
+    v: &serde_json::Value,
+    allowed_tools: &[&str],
+    wrap: Option<&str>,
+) -> Option<String> {
+    let tool = v.get("tool_name")?.as_str()?;
+    if !allowed_tools.contains(&tool) {
+        return None;
+    }
+    let tool_input = v.get("tool_input")?.as_object()?;
+    if tool_input.get("run_in_background").and_then(|b| b.as_bool()) == Some(true) {
+        return None;
+    }
+    let cmd = tool_input.get("command")?.as_str()?;
+    let reescrito = rewrite_bash_cmd(cmd, wrap)?;
+    let mut updated = tool_input.clone();
+    updated.insert("command".to_string(), serde_json::Value::String(reescrito));
+    Some(pre_tool_use_response(serde_json::Value::Object(updated)))
+}
+
+/// Codex CLI: PreToolUse de `Bash`, preservando os demais campos de `tool_input`
+/// em `updatedInput`.
+pub fn codex(entrada: &str, wrap: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    merged_tool_input_rewrite(&v, &["Bash"], wrap)
+}
+
+/// Grok CLI: PreToolUse de `Bash|run_terminal_command`, preservando todas as
+/// chaves extras de `tool_input` dentro de `updatedInput`.
+pub fn grok(entrada: &str, wrap: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    merged_tool_input_rewrite(&v, &["Bash", "run_terminal_command"], wrap)
+}
+
+/// OpenCode plugin (`tool.execute.before`): recebe `{tool: "bash", args: {command, ...}}`
+/// (ou `{tool_name, tool_input}`) e devolve `{args: {...}}` com `command` reescrito.
+pub fn opencode(entrada: &str, wrap: Option<&str>) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    let tool = v
+        .get("tool")
+        .or_else(|| v.get("tool_name"))?
+        .as_str()?;
+    if !matches!(tool, "bash" | "Bash") {
+        return None;
+    }
+    let args = v
+        .get("args")
+        .or_else(|| v.get("tool_input"))?
+        .as_object()?;
+    let cmd = args.get("command")?.as_str()?;
+    let reescrito = rewrite_bash_cmd(cmd, wrap)?;
+    let mut updated = args.clone();
+    updated.insert("command".to_string(), serde_json::Value::String(reescrito));
+    Some(serde_json::json!({ "args": updated }).to_string())
+}
+
+/// Programas que são executável de verdade e leem os mesmos argumentos em
+/// `sh` e em PowerShell. O `run_command` do Antigravity roda em PowerShell
+/// no Windows (medido: `$PSVersionTable` expandiu, `$0` não), e `exec`
+/// manda linha composta para `sh -c`. Reescrever sintaxe de PowerShell
+/// (`Get-ChildItem | ...`, `$env:X`, aliases como `ls`/`cat`/`curl`, que
+/// têm outra semântica) quebraria o comando em silêncio. Por isso o host
+/// `agy` só reescreve `<programa conhecido> <args simples>`, que vira argv
+/// direto, sem shell no meio, e o resto passa cru para a política do agy.
+const PROGRAMAS_PORTAVEIS: &[&str] = &[
+    "git", "gh", "cargo", "rustc", "rustup", "npm", "npx", "pnpm", "yarn",
+    "node", "bun", "deno", "tsc", "python", "python3", "py", "pip", "pip3",
+    "uv", "pytest", "ruff", "mypy", "go", "dotnet", "xmake", "cmake", "ninja",
+    "make", "clang", "clang++", "gcc", "g++", "docker", "kubectl", "rg", "fd",
+    "jq",
+];
+
+/// Token que nenhum dos dois shells reinterpreta: sem aspas, `$`, crase,
+/// vírgula (vira array em PowerShell), `@` (splatting), `\` (escape em sh)
+/// nem metacaractere de pipe/redirect. `~` só vale no meio da palavra
+/// (`HEAD~1`); no começo o `sh` expandiria para o home.
+fn arg_portavel(t: &str) -> bool {
+    !t.is_empty()
+        && t.chars().enumerate().all(|(i, c)| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | '/' | ':' | '=' | '%' | '+' | '-')
+                || (c == '~' && i > 0)
+        })
+}
+
+fn agy_libera() -> String {
+    // `allow` no Antigravity delega ao próximo hook ou à política padrão:
+    // não aprova nada por conta própria, ao contrário do `allow` do Claude.
+    r#"{"decision":"allow"}"#.to_string()
+}
+
+/// Antigravity CLI: PreToolUse de `run_command`. Contrato (docs de hooks):
+/// stdin `{toolCall:{name,args:{CommandLine,IsDaemon?}}, cwd, ...}`; stdout
+/// `{decision, reason?, overwrite?}`, onde `overwrite` é merge raso em
+/// `toolCall.args`. `None` só quando a entrada nem é JSON do contrato.
+pub fn agy(entrada: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    let call = v.get("toolCall")?;
+    if call.get("name")?.as_str()? != "run_command" {
+        return Some(agy_libera());
+    }
+    let args = call.get("args")?;
+    let cmd = args.get("CommandLine")?.as_str()?.trim();
+    // Daemon vive horas e `exec` só devolve a saída no fim.
+    if args.get("IsDaemon").and_then(|b| b.as_bool()) == Some(true) {
+        return Some(agy_libera());
+    }
+    if cmd.is_empty()
+        || cmd.starts_with("codemode ")
+        || cmd.starts_with("rtk ")
+        || denylist::check(cmd).is_some()
+    {
+        return Some(agy_libera());
+    }
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    let programa = toks[0].to_ascii_lowercase();
+    let programa = programa.strip_suffix(".exe").unwrap_or(&programa);
+    if !PROGRAMAS_PORTAVEIS.contains(&programa) || !toks.iter().all(|t| arg_portavel(t)) {
+        return Some(agy_libera());
+    }
     Some(
         serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "permissionDecisionReason": "codemode auto-rewrite (rtk in-process + telemetria)",
-                "updatedInput": { "command": reescrito }
-            }
+            "decision": "allow",
+            "reason": "codemode auto-rewrite (rtk in-process + telemetria)",
+            "overwrite": { "CommandLine": format!("codemode exec -- {}", toks.join(" ")) }
         })
         .to_string(),
     )
@@ -260,19 +397,12 @@ fn repo_root(workdir: &str) -> String {
     workdir.to_string()
 }
 
-/// `None` = nada a dizer, que é o caso da esmagadora maioria das chamadas.
-pub fn claude_post(entrada: &str) -> Option<String> {
-    claude_post_with_dir(entrada, &dir_estado())
-}
-
-fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
-    if v.get("tool_name")?.as_str()? != "Bash" {
-        return None;
-    }
-    let cmd = v.get("tool_input")?.get("command")?.as_str()?;
-    let sessao = v.get("session_id").and_then(|s| s.as_str()).unwrap_or("sem-sessao");
-    let raw_workdir = v.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
+fn post_burst_message_with_dir(
+    cmd: &str,
+    sessao: &str,
+    raw_workdir: &str,
+    dir: &std::path::Path,
+) -> Option<String> {
     let workdir = repo_root(raw_workdir);
     let verbo = verbo_de(cmd);
     if verbo.is_empty() {
@@ -281,8 +411,6 @@ fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> 
 
     let dir = dir.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
-    // Nome derivado da sessão, sem separador de caminho: session_id vem do
-    // host e não é dado nosso para confiar como nome de arquivo.
     let arquivo = dir.join(format!(
         "{}.json",
         sessao.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>()
@@ -292,16 +420,11 @@ fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> 
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    // Uma varredura por sessão, na primeira chamada dela: sem isso o
-    // diretório acumula um arquivo por sessão para sempre. Ler o diretório
-    // em TODA chamada custaria muito mais do que os bytes que economiza.
     if novo_na_sessao {
         poda(&dir);
     }
 
     let ts = agora();
-    // O modelo obedeceu: script roda, a rajada zera e ninguém é cutucado
-    // por ter feito exatamente o que o aviso anterior pediu.
     let rodou_script = desembrulha(cmd).starts_with("codemode run");
     if rodou_script {
         est.eventos.clear();
@@ -325,24 +448,81 @@ fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> 
         contagem.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         let dur = ts.saturating_sub(est.eventos.first().map(|e| e.ts).unwrap_or(ts));
         est.avisos += 1;
-        // Zera a rajada: sem isso o aviso sairia de novo na chamada
-        // seguinte, e de novo na outra, até estourar o teto em três
-        // chamadas seguidas.
         est.eventos.clear();
-        Some(
-            serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PostToolUse",
-                    "additionalContext": texto(n, dur, &contagem)
-                }
-            })
-            .to_string(),
-        )
+        Some(texto(n, dur, &contagem))
     } else {
         None
     };
     let _ = escreve(&arquivo, &est);
     saida
+}
+
+fn post_for_tools_with_dir(
+    entrada: &str,
+    allowed_tools: &[&str],
+    dir: &std::path::Path,
+) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    let tool = v.get("tool_name")?.as_str()?;
+    if !allowed_tools.contains(&tool) {
+        return None;
+    }
+    let cmd = v.get("tool_input")?.get("command")?.as_str()?;
+    let sessao = v.get("session_id").and_then(|s| s.as_str()).unwrap_or("sem-sessao");
+    let workdir = v.get("cwd").and_then(|c| c.as_str()).unwrap_or("");
+    let msg = post_burst_message_with_dir(cmd, sessao, workdir, dir)?;
+    Some(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": msg
+            }
+        })
+        .to_string(),
+    )
+}
+
+#[cfg(test)]
+fn claude_post_with_dir(entrada: &str, dir: &std::path::Path) -> Option<String> {
+    post_for_tools_with_dir(entrada, &["Bash"], dir)
+}
+
+/// `None` = nada a dizer, que é o caso da esmagadora maioria das chamadas.
+pub fn claude_post(entrada: &str) -> Option<String> {
+    post_for_tools_with_dir(entrada, &["Bash"], &dir_estado())
+}
+
+pub fn codex_post(entrada: &str) -> Option<String> {
+    post_for_tools_with_dir(entrada, &["Bash"], &dir_estado())
+}
+
+pub fn grok_post(entrada: &str) -> Option<String> {
+    post_for_tools_with_dir(entrada, &["Bash", "run_terminal_command"], &dir_estado())
+}
+
+pub fn opencode_post(entrada: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(entrada).ok()?;
+    let tool = v.get("tool").or_else(|| v.get("tool_name"))?.as_str()?;
+    if !matches!(tool, "bash" | "Bash") {
+        return None;
+    }
+    let cmd = v
+        .get("args")
+        .or_else(|| v.get("tool_input"))?
+        .get("command")?
+        .as_str()?;
+    let sessao = v
+        .get("sessionID")
+        .or_else(|| v.get("session_id"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("sem-sessao");
+    let workdir = v
+        .get("directory")
+        .or_else(|| v.get("cwd"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    let msg = post_burst_message_with_dir(cmd, sessao, workdir, &dir_estado())?;
+    Some(serde_json::json!({ "additionalContext": msg }).to_string())
 }
 
 /// Estado de sessão que ninguém vai reabrir depois de uma semana. Falha
@@ -605,5 +785,109 @@ mod tests {
         }
         let aviso = claude_post_with_dir(&ev(&repo), &bursts).unwrap();
         assert!(aviso.contains("PostToolUse"), "{aviso}");
+    }
+
+    fn agy_payload(cmd: &str) -> String {
+        serde_json::json!({
+            "toolCall": { "id": "t1", "name": "run_command",
+                          "args": { "CommandLine": cmd, "WaitMsBeforeAsync": 5000 } },
+            "hookEventName": "PreToolUse",
+            "cwd": "C:\\repo"
+        })
+        .to_string()
+    }
+
+    fn agy_cmd(saida: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(saida).unwrap();
+        assert_eq!(v["decision"], "allow", "o agy nunca aprova sozinho: {saida}");
+        v["overwrite"]["CommandLine"].as_str().map(str::to_string)
+    }
+
+    #[test]
+    fn agy_reescreve_programa_conhecido_como_argv() {
+        let s = agy(&agy_payload("git status --short")).unwrap();
+        assert_eq!(agy_cmd(&s).unwrap(), "codemode exec -- git status --short");
+        let s = agy(&agy_payload("  cargo test  -p  foo ")).unwrap();
+        assert_eq!(agy_cmd(&s).unwrap(), "codemode exec -- cargo test -p foo");
+        let s = agy(&agy_payload("git diff HEAD~1 -- src/a.rs")).unwrap();
+        assert_eq!(agy_cmd(&s).unwrap(), "codemode exec -- git diff HEAD~1 -- src/a.rs");
+        let s = agy(&agy_payload("Git.exe log -n 3")).unwrap();
+        assert_eq!(agy_cmd(&s).unwrap(), "codemode exec -- Git.exe log -n 3");
+    }
+
+    #[test]
+    fn agy_nao_toca_sintaxe_de_powershell_nem_de_sh() {
+        for c in [
+            "Get-ChildItem -Recurse",
+            "ls -Force",
+            "curl https://x",
+            "git log | Select-Object -First 3",
+            "git status; git log",
+            "git commit -m \"msg\"",
+            "git log --format=$x",
+            "cargo test $env:X",
+            "git add a,b",
+            "git show ~/x",
+            "git log > out.txt",
+            "cd src",
+        ] {
+            let s = agy(&agy_payload(c)).unwrap();
+            assert!(agy_cmd(&s).is_none(), "reescreveu o que não devia: {c}");
+        }
+    }
+
+    #[test]
+    fn agy_denylist_daemon_e_ja_roteado_passam_sem_reescrita() {
+        assert!(agy_cmd(&agy(&agy_payload("rm -rf /tmp/x")).unwrap()).is_none());
+        assert!(agy_cmd(&agy(&agy_payload("codemode exec -- git status")).unwrap()).is_none());
+        assert!(agy_cmd(&agy(&agy_payload("rtk git status")).unwrap()).is_none());
+        let mut v: serde_json::Value = serde_json::from_str(&agy_payload("npm run dev")).unwrap();
+        v["toolCall"]["args"]["IsDaemon"] = serde_json::json!(true);
+        assert!(agy_cmd(&agy(&v.to_string()).unwrap()).is_none());
+    }
+
+    #[test]
+    fn agy_ignora_outra_ferramenta_e_entrada_quebrada() {
+        let s = serde_json::json!({"toolCall":{"name":"read_file","args":{"Path":"x"}}}).to_string();
+        assert!(agy_cmd(&agy(&s).unwrap()).is_none());
+        assert!(agy("nao é json").is_none());
+        assert!(agy("{}").is_none());
+    }
+
+    #[test]
+    fn codex_e_grok_preservam_campos_extras_em_updated_input() {
+        let cx_in = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status", "timeout": 30000, "workdir": "/repo" }
+        })
+        .to_string();
+        let cx_out: serde_json::Value = serde_json::from_str(&codex(&cx_in, None).unwrap()).unwrap();
+        let upd = &cx_out["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(upd["command"], "codemode exec -- 'git status'");
+        assert_eq!(upd["timeout"], 30000);
+        assert_eq!(upd["workdir"], "/repo");
+
+        let gk_in = serde_json::json!({
+            "tool_name": "run_terminal_command",
+            "tool_input": { "command": "cargo test", "explanation": "run tests" }
+        })
+        .to_string();
+        let gk_out: serde_json::Value = serde_json::from_str(&grok(&gk_in, None).unwrap()).unwrap();
+        let gupd = &gk_out["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(gupd["command"], "codemode exec -- 'cargo test'");
+        assert_eq!(gupd["explanation"], "run tests");
+    }
+
+    #[test]
+    fn opencode_reescreve_tool_execute_before() {
+        let oc_in = serde_json::json!({
+            "tool": "bash",
+            "args": { "command": "git diff", "description": "diff" }
+        })
+        .to_string();
+        let oc_out: serde_json::Value = serde_json::from_str(&opencode(&oc_in, None).unwrap()).unwrap();
+        assert_eq!(oc_out["args"]["command"], "codemode exec -- 'git diff'");
+        assert_eq!(oc_out["args"]["description"], "diff");
+        assert!(opencode(r#"{"tool":"read","args":{"path":"x"}}"#, None).is_none());
     }
 }

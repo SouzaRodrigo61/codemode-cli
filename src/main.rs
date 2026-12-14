@@ -28,6 +28,14 @@ struct Cli {
 enum HookHost {
     /// Claude Code: JSON do PreToolUse na stdin.
     Claude,
+    /// Codex CLI: JSON do PreToolUse na stdin.
+    Codex,
+    /// Grok CLI: JSON do PreToolUse (Bash|run_terminal_command) na stdin.
+    Grok,
+    /// Antigravity CLI (`agy`): JSON do PreToolUse de `run_command` na stdin.
+    Agy,
+    /// OpenCode plugin (`tool.execute.before` / `--post`): JSON na stdin.
+    Opencode,
 }
 
 #[derive(Subcommand)]
@@ -368,24 +376,109 @@ fn main() {
                         println!("{json}");
                     }
                 }
+                HookHost::Codex => {
+                    let saida = if post {
+                        hook::codex_post(&entrada)
+                    } else {
+                        hook::codex(&entrada, wrap.as_deref())
+                    };
+                    if let Some(json) = saida {
+                        println!("{json}");
+                    }
+                }
+                HookHost::Grok => {
+                    let saida = if post {
+                        hook::grok_post(&entrada)
+                    } else {
+                        hook::grok(&entrada, wrap.as_deref())
+                    };
+                    if let Some(json) = saida {
+                        println!("{json}");
+                    }
+                }
+                // O PostToolUse do agy só aceita `{}` como resposta: não há
+                // onde injetar o aviso de rajada, então `--post` não faz nada.
+                HookHost::Agy => {
+                    if !post {
+                        if let Some(json) = hook::agy(&entrada) {
+                            println!("{json}");
+                        }
+                    }
+                }
+                HookHost::Opencode => {
+                    let saida = if post {
+                        hook::opencode_post(&entrada)
+                    } else {
+                        hook::opencode(&entrada, wrap.as_deref())
+                    };
+                    if let Some(json) = saida {
+                        println!("{json}");
+                    }
+                }
             }
             std::process::exit(0);
         }
         Commands::Hooks { acao, host, wrap, settings, dry_run } => {
-            if host != "claude" {
-                eprintln!("codemode hooks: host suportado hoje é `claude` (recebi `{host}`)");
-                std::process::exit(2);
+            if host == "agy" {
+                if wrap.is_some() {
+                    eprintln!("codemode hooks: `--wrap` não existe para `agy` (o hook dele só reescreve comandos simples)");
+                    std::process::exit(2);
+                }
+                let caminho = settings.unwrap_or_else(hooks::caminho_agy);
+                let r = match acao.as_str() {
+                    "install" => hooks::instala_agy(&caminho, &hooks::binario_absoluto(), dry_run)
+                        .map(|linhas| linhas.join("\n")),
+                    "uninstall" => hooks::desinstala_agy(&caminho)
+                        .map(|n| format!("{n} hook(s) removido(s) de {}", caminho.display())),
+                    outra => {
+                        eprintln!("codemode hooks: ação é `install` ou `uninstall` (recebi `{outra}`)");
+                        std::process::exit(2);
+                    }
+                };
+                match r {
+                    Ok(msg) => { println!("{msg}"); std::process::exit(0); }
+                    Err(e) => { eprintln!("codemode hooks: {e}"); std::process::exit(1); }
+                }
             }
-            let caminho = settings.unwrap_or_else(hooks::caminho_settings);
+            if host == "opencode" {
+                let caminho = settings.unwrap_or_else(hooks::caminho_opencode);
+                let r = match acao.as_str() {
+                    "install" => hooks::instala_opencode(&caminho, &hooks::binario_absoluto(), wrap.as_deref(), dry_run)
+                        .map(|linhas| linhas.join("\n")),
+                    "uninstall" => hooks::desinstala_opencode(&caminho)
+                        .map(|n| format!("{n} hook(s) removido(s) de {}", caminho.display())),
+                    outra => {
+                        eprintln!("codemode hooks: ação é `install` ou `uninstall` (recebi `{outra}`)");
+                        std::process::exit(2);
+                    }
+                };
+                match r {
+                    Ok(msg) => { println!("{msg}"); std::process::exit(0); }
+                    Err(e) => { eprintln!("codemode hooks: {e}"); std::process::exit(1); }
+                }
+            }
+            let (caminho, matcher) = match host.as_str() {
+                "claude" => (settings.unwrap_or_else(hooks::caminho_settings), "Bash"),
+                "codex" => (settings.unwrap_or_else(hooks::caminho_codex), "Bash"),
+                "grok" => (settings.unwrap_or_else(hooks::caminho_grok), "Bash|run_terminal_command"),
+                _ => {
+                    eprintln!("codemode hooks: hosts suportados: `claude`, `codex`, `grok`, `agy`, `opencode` (recebi `{host}`)");
+                    std::process::exit(2);
+                }
+            };
             let r = match acao.as_str() {
-                "install" => hooks::instala(&hooks::Plano {
-                    settings: caminho,
-                    binario: hooks::binario_absoluto(),
-                    wrap,
-                    dry_run,
-                })
+                "install" => hooks::instala_host(
+                    &hooks::Plano {
+                        settings: caminho,
+                        binario: hooks::binario_absoluto(),
+                        wrap,
+                        dry_run,
+                    },
+                    &host,
+                    matcher,
+                )
                 .map(|linhas| linhas.join("\n")),
-                "uninstall" => hooks::desinstala(&caminho)
+                "uninstall" => hooks::desinstala_host(&caminho, &format!("hook {host}"))
                     .map(|n| format!("{n} hook(s) removido(s) de {}", caminho.display())),
                 outra => {
                     eprintln!("codemode hooks: ação é `install` ou `uninstall` (recebi `{outra}`)");

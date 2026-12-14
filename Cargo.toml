@@ -14,7 +14,7 @@ path = "src/main.rs"
 # olhando as chamadas de verdade em vez de regex sobre o fonte (#13).
 rhai = { version = "1.19", features = ["sync", "internals", "metadata"] }
 glob = "0.3"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 shell-words = "1"
 # Ja presentes no lock via rtk -- adicionar como dep direta nao baixa nada novo.
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +25,7 @@ ignore = "0.4"
 # In-process filter calls instead of spawning the rtk binary -- see
 # src/primitives.rs's run_shell_impl for why (measured: spawning rtk costs
 # 3.5-13ms depending on path, more than some filtered commands cost raw).
-rtk = { git = "https://github.com/SouzaRodrigo61/rtk", branch = "develop" }
+rtk = { git = "https://github.com/SouzaRodrigo61/rtk", branch = "develop", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2"
