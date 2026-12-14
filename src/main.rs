@@ -122,8 +122,8 @@ enum Commands {
         /// Max bytes of output before truncation -- the runaway guard.
         #[arg(long = "max-output", default_value_t = 1_048_576)]
         max_output: usize,
-        /// Warn (never truncate) past this many bytes: output costs token.
-        #[arg(long = "max-context", default_value_t = 65_536)]
+        /// Truncate and spill to $TMPDIR past this many bytes (0 disables).
+        #[arg(long = "max-context", default_value_t = 16_384)]
         max_context: usize,
         /// Run even if the command matches a denylist rule.
         #[arg(long)]
@@ -310,21 +310,18 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => { eprintln!("codemode: {e}"); std::process::exit(1); }
             };
-            let (mut saida, codigo) = match primitives::exec_one(&sandbox, &cmd, confirm) {
+            let (saida, codigo) = match primitives::exec_one(&sandbox, &cmd, confirm) {
                 Ok(v) => v,
                 Err(e) => { eprintln!("codemode: {e}"); std::process::exit(2); }
             };
-            if saida.len() > max_output {
-                saida.truncate(max_output);
-                saida.push_str("\n[... saída truncada em --max-output]");
-            }
-            if saida.len() > max_context {
-                eprintln!(
-                    "codemode: saída de {}B passou de --max-context ({}B) -- isso é relido em toda chamada seguinte da sessão",
-                    saida.len(), max_context
-                );
-            }
-            print!("{saida}");
+            let cap = if max_context == 0 {
+                max_output
+            } else {
+                max_context.min(max_output)
+            };
+            let mut sink = primitives::OutputSink::new(cap);
+            sink.push(&saida);
+            print_output_sink(&sink, max_context);
             // Mesmo extrator do hook, e de propósito: `cmd.first()` seria
             // a linha inteira (o hook manda tudo num argumento só, é o que
             // preserva pipe e `&&`), e a primeira palavra seria `cd` em
@@ -347,7 +344,7 @@ fn main() {
                 prims,
                 prims_shell: verbos,
                 prim_total: 1,
-                out_bytes: saida.len() as u64,
+                out_bytes: sink.buf.len() as u64,
                 exit_code: codigo,
                 ms: started.elapsed().as_millis() as u64,
                 kind: Some(telemetry::classify(&workdir_abs, None)),
@@ -969,15 +966,19 @@ fn detect_host_sandbox() -> Option<String> {
 
 fn print_sink(sink: &primitives::SharedSink, max_context: usize) {
     let s = sink.lock().unwrap();
+    print_output_sink(&s, max_context);
+}
+
+fn print_output_sink(s: &primitives::OutputSink, max_context: usize) {
     print!("{}", s.buf);
-    avisa_contexto(&s, max_context);
+    avisa_contexto(s, max_context);
     if s.truncated {
         match &s.spill_path {
             Some(path) => {
                 eprintln!(
                     "codemode: output truncated / saída cortada em {} B ({}); inteira em: {}",
                     s.cap,
-                    if s.cap == max_context { "--max-context" } else { "--max-output" },
+                    if max_context > 0 && s.cap == max_context { "--max-context" } else { "--max-output" },
                     path.display()
                 );
                 if let Some(tail) = s.tail_preview(512) {

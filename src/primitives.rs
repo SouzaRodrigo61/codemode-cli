@@ -582,15 +582,243 @@ const RTK_WORTH_ROUTING: &[&str] = &[
 /// other flags returns `None` on purpose rather than risking a semantic
 /// mismatch between what the script asked for and what the fixed-shape lib
 /// function would actually run.
+fn filter_cargo_build_output(raw: &str) -> String {
+    let mut kept = Vec::new();
+    let mut finished_line = None;
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Finished ") {
+            finished_line = Some(line);
+            continue;
+        }
+        if trimmed.starts_with("Compiling ")
+            || trimmed.starts_with("Checking ")
+            || trimmed.starts_with("Downloading ")
+            || trimmed.starts_with("Downloaded ")
+            || trimmed.starts_with("Locking ")
+            || trimmed.starts_with("Updating ")
+            || trimmed.starts_with("Fresh ")
+            || trimmed.starts_with("Blocking waiting for file lock")
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    if kept.iter().all(|l| l.trim().is_empty()) {
+        if let Some(fin) = finished_line {
+            return format!("{fin}\n");
+        }
+        return "ok\n".to_string();
+    }
+    if let Some(fin) = finished_line {
+        kept.push(fin);
+    }
+    let mut out = kept.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn cap_lines(raw: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() <= max_lines {
+        return raw.to_string();
+    }
+    let mut out = lines[..max_lines].join("\n");
+    out.push_str(&format!("\n... ({} more lines)\n", lines.len() - max_lines));
+    out
+}
+
+fn pattern_has_regex_meta(pat: &str) -> bool {
+    pat.chars()
+        .any(|c| matches!(c, '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '^' | '$' | '|' | '\\'))
+}
+
+fn try_in_process_grep(
+    words: &[String],
+    sandbox: &Sandbox,
+    cwd: &Path,
+) -> Option<Result<String, Box<EvalAltResult>>> {
+    let mut recursive = false;
+    let mut ignore_case = false;
+    let mut fixed = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut end_of_flags = false;
+
+    for w in &words[1..] {
+        if !end_of_flags && w == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && w.starts_with("--") {
+            match w.as_str() {
+                "--recursive" => recursive = true,
+                "--ignore-case" => ignore_case = true,
+                "--fixed-strings" => fixed = true,
+                "--line-number" | "--with-filename" | "--no-filename" | "--color=never"
+                | "--color=always" | "--color=auto" => {}
+                _ => return None,
+            }
+            continue;
+        }
+        if !end_of_flags && w.starts_with('-') && w.len() > 1 {
+            for c in w[1..].chars() {
+                match c {
+                    'r' | 'R' => recursive = true,
+                    'i' => ignore_case = true,
+                    'F' => fixed = true,
+                    'n' | 'H' | 'h' | 'I' => {}
+                    _ => return None,
+                }
+            }
+            continue;
+        }
+        positional.push(w.as_str());
+    }
+
+    let pattern = *positional.first()?;
+    if !fixed && pattern_has_regex_meta(pattern) {
+        return None;
+    }
+    let path_args: Vec<&str> = if positional.len() > 1 {
+        positional[1..].to_vec()
+    } else if recursive {
+        vec!["."]
+    } else {
+        return None;
+    };
+
+    let mut roots = Vec::with_capacity(path_args.len());
+    for p in &path_args {
+        let resolved = sandbox.resolve_in(cwd, p).ok()?;
+        roots.push(resolved);
+    }
+
+    const MAX_PER_FILE: usize = 30;
+    const MAX_TOTAL: usize = 150;
+    const MAX_LINE_CHARS: usize = 240;
+
+    let needle_lower = if ignore_case { Some(pattern.to_lowercase()) } else { None };
+    let mut out = String::new();
+    let mut total_matches = 0usize;
+    let mut total_files = 0usize;
+    let mut truncated_total = false;
+
+    for start in roots {
+        let mut builder = ignore::WalkBuilder::new(&start);
+        builder
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .hidden(false);
+        if !recursive && start.is_dir() {
+            builder.max_depth(Some(1));
+        }
+
+        for entry in builder.build().flatten() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else { continue };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+
+            let mut file_matches: Vec<(usize, &str)> = Vec::new();
+            let mut file_total = 0usize;
+            for (idx, line) in text.lines().enumerate() {
+                let matched = match &needle_lower {
+                    Some(nl) => line.to_lowercase().contains(nl.as_str()),
+                    None => line.contains(pattern),
+                };
+                if matched {
+                    file_total += 1;
+                    if file_matches.len() < MAX_PER_FILE {
+                        file_matches.push((idx + 1, line));
+                    }
+                }
+            }
+            if file_total == 0 {
+                continue;
+            }
+            total_files += 1;
+            let rel = entry
+                .path()
+                .strip_prefix(cwd)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push_str(&format!("{rel}:\n"));
+            for (ln, line) in file_matches {
+                if total_matches >= MAX_TOTAL {
+                    truncated_total = true;
+                    break;
+                }
+                let trimmed = line.trim();
+                let shown: String = if trimmed.chars().count() > MAX_LINE_CHARS {
+                    let s: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
+                    format!("{s}...")
+                } else {
+                    trimmed.to_string()
+                };
+                out.push_str(&format!("  {ln}: {shown}\n"));
+                total_matches += 1;
+            }
+            if file_total > MAX_PER_FILE {
+                out.push_str(&format!("  ... ({} more matches in file)\n", file_total - MAX_PER_FILE));
+            }
+            if truncated_total {
+                break;
+            }
+        }
+        if truncated_total {
+            break;
+        }
+    }
+
+    if total_matches == 0 {
+        return Some(Err(falha_de_shell(&words.join(" "), 1, "")));
+    }
+    if truncated_total {
+        out.push_str(&format!("... (capped at {MAX_TOTAL} matches across {total_files}+ files)\n"));
+    }
+    Some(Ok(out))
+}
+
+#[cfg(test)]
 fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<String, Box<EvalAltResult>>> {
+    try_in_process_filter_in(words, sandbox, &sandbox.root, &[])
+}
+
+fn try_in_process_filter_in(
+    words: &[String],
+    sandbox: &Sandbox,
+    cwd: &Path,
+    envs: &[(String, String)],
+) -> Option<Result<String, Box<EvalAltResult>>> {
     let to_result = |r: Result<String, String>| match r {
         Ok(s) => Ok(s),
         Err(e) => Err(to_err(format!("run_shell: {e}"))),
     };
 
     match words {
-        [cargo, sub] if cargo == "cargo" && sub == "test" => {
-            let output = { let mut c = Command::new("cargo"); c.arg("test").current_dir(&sandbox.root); exec_com_deadline(c, sandbox.cmd_timeout, "cargo test") };
+        [cargo, sub, rest @ ..]
+            if cargo == "cargo" && matches!(sub.as_str(), "test" | "check" | "clippy" | "build") =>
+        {
+            let output = {
+                let mut c = Command::new("cargo");
+                c.arg(sub).args(rest).current_dir(cwd);
+                for (k, v) in envs {
+                    c.env(k, v);
+                }
+                exec_com_deadline(c, sandbox.cmd_timeout, &format!("cargo {sub}"))
+            };
             let output = match output {
                 Ok(o) => o,
                 Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn cargo: {e}")))),
@@ -598,7 +826,11 @@ fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<S
             let mut combined = String::new();
             combined.push_str(&String::from_utf8_lossy(&output.stdout));
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            let filtered = rtk::filters::cargo_test(&combined);
+            let filtered = if sub == "test" {
+                rtk::filters::cargo_test(&combined)
+            } else {
+                filter_cargo_build_output(&combined)
+            };
             if !output.status.success() {
                 return Some(Err(falha_de_shell(
                     &words.join(" "),
@@ -608,22 +840,68 @@ fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<S
             }
             Some(Ok(filtered))
         }
-        [git, sub] if git == "git" && sub == "diff" => Some(to_result(rtk::filters::git_diff(&sandbox.root, 500))),
-        [git, sub] if git == "git" && sub == "status" => Some(to_result(rtk::filters::git_status(&sandbox.root))),
-        [git, sub] if git == "git" && sub == "log" => Some(to_result(rtk::filters::git_log(&sandbox.root, 10))),
-        [git, sub, limit_arg] if git == "git" && sub == "log" => limit_arg
+        [git, c_flag, dir, rest @ ..] if git == "git" && c_flag == "-C" && !rest.is_empty() => {
+            let target = sandbox.resolve_in(cwd, dir).ok()?;
+            if !target.is_dir() {
+                return None;
+            }
+            let mut inner = Vec::with_capacity(1 + rest.len());
+            inner.push("git".to_string());
+            inner.extend(rest.iter().cloned());
+            try_in_process_filter_in(&inner, sandbox, &target, envs)
+        }
+        [git, sub] if git == "git" && sub == "diff" && envs.is_empty() => {
+            Some(to_result(rtk::filters::git_diff(cwd, 500)))
+        }
+        [git, sub] if git == "git" && sub == "status" && envs.is_empty() => {
+            Some(to_result(rtk::filters::git_status(cwd)))
+        }
+        [git, sub] if git == "git" && sub == "log" && envs.is_empty() => {
+            Some(to_result(rtk::filters::git_log(cwd, 10)))
+        }
+        [git, sub, limit_arg] if git == "git" && sub == "log" && envs.is_empty() => limit_arg
             .strip_prefix('-')
             .and_then(|n| n.parse::<usize>().ok())
-            .map(|n| to_result(rtk::filters::git_log(&sandbox.root, n))),
+            .map(|n| to_result(rtk::filters::git_log(cwd, n))),
+        [git, sub, flag, rest @ ..]
+            if git == "git"
+                && ((sub == "diff" && flag == "--stat")
+                    || (sub == "log" && flag == "--oneline")
+                    || (sub == "show" && flag == "--stat")) =>
+        {
+            let mut c = Command::new("git");
+            c.arg(sub).arg(flag).args(rest).current_dir(cwd);
+            for (k, v) in envs {
+                c.env(k, v);
+            }
+            let output = match exec_com_deadline(c, sandbox.cmd_timeout, &format!("git {sub}")) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn git: {e}")))),
+            };
+            let mut combined = String::new();
+            combined.push_str(&String::from_utf8_lossy(&output.stdout));
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            if !output.status.success() {
+                return Some(Err(falha_de_shell(
+                    &words.join(" "),
+                    output.status.code().unwrap_or(-1),
+                    &combined,
+                )));
+            }
+            Some(Ok(cap_lines(&combined, 120)))
+        }
+        [grep, ..] if grep == "grep" && !grep_shape_rtk_would_passthrough(words) => {
+            try_in_process_grep(words, sandbox, cwd)
+        }
         // Everything after "gh pr diff" (PR number, `--repo owner/name`,
         // etc.) passes straight through to the real `gh` invocation -- no
         // fixed-arity restriction like the git arms above, since a bare
         // `gh pr diff` and `gh pr diff 77 --repo owner/repo` are
         // both real, common shapes and neither changes what the filter
         // (compact_diff) needs to do.
-        [gh, pr, diff, rest @ ..] if gh == "gh" && pr == "pr" && diff == "diff" => {
+        [gh, pr, diff, rest @ ..] if gh == "gh" && pr == "pr" && diff == "diff" && envs.is_empty() => {
             let extra: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
-            Some(to_result(rtk::filters::gh_pr_diff(&sandbox.root, &extra)))
+            Some(to_result(rtk::filters::gh_pr_diff(cwd, &extra)))
         }
         // npx is heavily used in real production transcripts --
         // second only to pnpm among JS tooling. Unlike pnpm (see the long
@@ -631,7 +909,12 @@ fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<S
         // shapes have no filter yet), npx's filter is real and simple: a
         // pure output-boilerplate strip, same one `npm run` uses.
         [npx, rest @ ..] if npx == "npx" && !rest.is_empty() => {
-            let output = { let mut c = Command::new("npx"); c.args(rest).current_dir(&sandbox.root); exec_com_deadline(c, sandbox.cmd_timeout, "npx") };
+            let output = {
+                let mut c = Command::new("npx");
+                c.args(rest).current_dir(cwd);
+                for (k, v) in envs { c.env(k, v); }
+                exec_com_deadline(c, sandbox.cmd_timeout, "npx")
+            };
             let output = match output {
                 Ok(o) => o,
                 Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn npx: {e}")))),
@@ -658,7 +941,12 @@ fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<S
         // conservative npm-boilerplate-strip fallback for non-test output.
         // All args pass through to the real pnpm/npm invocation untouched.
         [pm, sub, rest @ ..] if (pm == "pnpm" || pm == "npm") && (sub == "test" || sub == "run") => {
-            let output = { let mut c = Command::new(pm.as_str()); c.arg(sub.as_str()).args(rest).current_dir(&sandbox.root); exec_com_deadline(c, sandbox.cmd_timeout, pm.as_str()) };
+            let output = {
+                let mut c = Command::new(pm.as_str());
+                c.arg(sub.as_str()).args(rest).current_dir(cwd);
+                for (k, v) in envs { c.env(k, v); }
+                exec_com_deadline(c, sandbox.cmd_timeout, pm.as_str())
+            };
             let output = match output {
                 Ok(o) => o,
                 Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn {pm}: {e}")))),
@@ -683,7 +971,12 @@ fn try_in_process_filter(words: &[String], sandbox: &Sandbox) -> Option<Result<S
         // design: collapses embedded cargo compile-progress runs, drops
         // Entering/Leaving chatter, passes everything else through.
         [make, rest @ ..] if make == "make" => {
-            let output = { let mut c = Command::new("make"); c.args(rest).current_dir(&sandbox.root); exec_com_deadline(c, sandbox.cmd_timeout, "make") };
+            let output = {
+                let mut c = Command::new("make");
+                c.args(rest).current_dir(cwd);
+                for (k, v) in envs { c.env(k, v); }
+                exec_com_deadline(c, sandbox.cmd_timeout, "make")
+            };
             let output = match output {
                 Ok(o) => o,
                 Err(e) => return Some(Err(to_err(format!("run_shell: failed to spawn make: {e}")))),
@@ -771,7 +1064,48 @@ fn grep_shape_rtk_would_passthrough(words: &[String]) -> bool {
 /// metachar ou aridade diferente devolve None e cai no spawn de sempre --
 /// divergir do shell de verdade seria pior que ser lento. Todo caminho passa
 /// pelo sandbox, igual as primitivas.
+fn parse_sed_range(expr: &str) -> Option<(usize, usize)> {
+    let inner = expr.strip_suffix('p')?;
+    if let Some((a, b)) = inner.split_once(',') {
+        let start: usize = a.parse().ok()?;
+        let end: usize = b.parse().ok()?;
+        if start == 0 || end < start {
+            return None;
+        }
+        Some((start, end))
+    } else {
+        let line: usize = inner.parse().ok()?;
+        if line == 0 {
+            return None;
+        }
+        Some((line, line))
+    }
+}
+
+fn parse_line_count_flag(flag: &str) -> Option<usize> {
+    if let Some(n) = flag.strip_prefix("-n") {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return n.parse().ok();
+        }
+        return None;
+    }
+    if let Some(n) = flag.strip_prefix('-') {
+        if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+            return n.parse().ok();
+        }
+    }
+    None
+}
+
 fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<String, Box<EvalAltResult>>> {
+    try_comando_nativo_in(words, sandbox, &sandbox.root)
+}
+
+fn try_comando_nativo_in(
+    words: &[String],
+    sandbox: &Sandbox,
+    cwd: &Path,
+) -> Option<Result<String, Box<EvalAltResult>>> {
     fn ok(s: String) -> Option<Result<String, Box<EvalAltResult>>> {
         Some(Ok(s))
     }
@@ -779,7 +1113,11 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
         Some(Err(falha_de_shell(&words.join(" "), codigo, "")))
     };
     let ler = |p: &str| -> Option<String> {
-        let alvo = sandbox.resolve(p).ok()?;
+        let alvo = sandbox.resolve_in(cwd, p).ok()?;
+        let meta = fs::metadata(&alvo).ok()?;
+        if meta.len() > 2 * 1024 * 1024 {
+            return None;
+        }
         fs::read_to_string(alvo).ok()
     };
 
@@ -787,7 +1125,7 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
     match partes.as_slice() {
         ["true"] => ok(String::new()),
         ["false"] => falha(1),
-        ["pwd"] => ok(format!("{}\n", sandbox.root.display())),
+        ["pwd"] => ok(format!("{}\n", cwd.display())),
 
         ["echo", resto @ ..] => ok(format!("{}\n", resto.join(" "))),
 
@@ -811,22 +1149,31 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
             ok(format!("{}\n", if texto.is_empty() { "." } else { &texto }))
         }
 
-        ["ls"] | ["ls", "-1"] => listar(sandbox, "."),
-        ["ls", dir] | ["ls", "-1", dir] if !dir.starts_with('-') => listar(sandbox, dir),
+        ["ls"] | ["ls", "-1"] => listar(sandbox, cwd, "."),
+        ["ls", dir] | ["ls", "-1", dir] if !dir.starts_with('-') => listar(sandbox, cwd, dir),
 
         ["test", "-f", alvo] => {
-            let existe = sandbox.resolve(alvo).map(|p| p.is_file()).unwrap_or(false);
+            let existe = sandbox.resolve_in(cwd, alvo).map(|p| p.is_file()).unwrap_or(false);
             if existe { ok(String::new()) } else { falha(1) }
         }
         ["test", "-d", alvo] => {
-            let existe = sandbox.resolve(alvo).map(|p| p.is_dir()).unwrap_or(false);
+            let existe = sandbox.resolve_in(cwd, alvo).map(|p| p.is_dir()).unwrap_or(false);
             if existe { ok(String::new()) } else { falha(1) }
         }
         ["test", "-e", alvo] => {
-            let existe = sandbox.resolve(alvo).map(|p| p.exists()).unwrap_or(false);
+            let existe = sandbox.resolve_in(cwd, alvo).map(|p| p.exists()).unwrap_or(false);
             if existe { ok(String::new()) } else { falha(1) }
         }
 
+        ["head", arquivo] if !arquivo.starts_with('-') => {
+            let conteudo = ler(arquivo)?;
+            let mut saida: String =
+                conteudo.lines().take(10).map(|l| format!("{l}\n")).collect();
+            if saida.is_empty() && !conteudo.is_empty() {
+                saida.push('\n');
+            }
+            ok(saida)
+        }
         ["head", "-n", n, arquivo] => {
             let limite: usize = n.parse().ok()?;
             let conteudo = ler(arquivo)?;
@@ -837,16 +1184,61 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
             }
             ok(saida)
         }
+        ["head", flag, arquivo] if parse_line_count_flag(flag).is_some() => {
+            let limite = parse_line_count_flag(flag)?;
+            let conteudo = ler(arquivo)?;
+            let mut saida: String =
+                conteudo.lines().take(limite).map(|l| format!("{l}\n")).collect();
+            if saida.is_empty() && !conteudo.is_empty() {
+                saida.push('\n');
+            }
+            ok(saida)
+        }
+        ["tail", arquivo] if !arquivo.starts_with('-') => {
+            let conteudo = ler(arquivo)?;
+            let lines: Vec<&str> = conteudo.lines().collect();
+            let start = lines.len().saturating_sub(10);
+            let saida: String = lines[start..].iter().map(|l| format!("{l}\n")).collect();
+            ok(saida)
+        }
+        ["tail", "-n", n, arquivo] if !n.starts_with('+') => {
+            let limite: usize = n.parse().ok()?;
+            let conteudo = ler(arquivo)?;
+            let lines: Vec<&str> = conteudo.lines().collect();
+            let start = lines.len().saturating_sub(limite);
+            let saida: String = lines[start..].iter().map(|l| format!("{l}\n")).collect();
+            ok(saida)
+        }
+        ["tail", flag, arquivo] if parse_line_count_flag(flag).is_some() => {
+            let limite = parse_line_count_flag(flag)?;
+            let conteudo = ler(arquivo)?;
+            let lines: Vec<&str> = conteudo.lines().collect();
+            let start = lines.len().saturating_sub(limite);
+            let saida: String = lines[start..].iter().map(|l| format!("{l}\n")).collect();
+            ok(saida)
+        }
+        ["sed", "-n", range, arquivo] if parse_sed_range(range).is_some() => {
+            let (start, end) = parse_sed_range(range)?;
+            let conteudo = ler(arquivo)?;
+            let saida: String = conteudo
+                .lines()
+                .enumerate()
+                .skip(start - 1)
+                .take(end - start + 1)
+                .map(|(_, l)| format!("{l}\n"))
+                .collect();
+            ok(saida)
+        }
 
         ["mkdir", "-p", dir] => {
-            let alvo = sandbox.resolve(dir).ok()?;
+            let alvo = sandbox.resolve_in(cwd, dir).ok()?;
             match fs::create_dir_all(alvo) {
                 Ok(()) => ok(String::new()),
                 Err(_) => None,
             }
         }
         ["touch", arquivo] => {
-            let alvo = sandbox.resolve(arquivo).ok()?;
+            let alvo = sandbox.resolve_in(cwd, arquivo).ok()?;
             if alvo.exists() {
                 // `touch` num arquivo existente so mexe no mtime; deixa pro
                 // shell, que faz isso direito.
@@ -858,7 +1250,7 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
             }
         }
         ["rm", arquivo] | ["rm", "-f", arquivo] => {
-            let alvo = sandbox.resolve(arquivo).ok()?;
+            let alvo = sandbox.resolve_in(cwd, arquivo).ok()?;
             if alvo.is_dir() {
                 return None;
             }
@@ -869,8 +1261,8 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
             }
         }
         ["cp", origem, destino] => {
-            let de = sandbox.resolve(origem).ok()?;
-            let para = sandbox.resolve(destino).ok()?;
+            let de = sandbox.resolve_in(cwd, origem).ok()?;
+            let para = sandbox.resolve_in(cwd, destino).ok()?;
             if de.is_dir() || para.is_dir() {
                 return None;
             }
@@ -880,8 +1272,8 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
             }
         }
         ["mv", origem, destino] => {
-            let de = sandbox.resolve(origem).ok()?;
-            let para = sandbox.resolve(destino).ok()?;
+            let de = sandbox.resolve_in(cwd, origem).ok()?;
+            let para = sandbox.resolve_in(cwd, destino).ok()?;
             if para.is_dir() {
                 return None;
             }
@@ -893,15 +1285,15 @@ fn try_comando_nativo(words: &[String], sandbox: &Sandbox) -> Option<Result<Stri
 
         // `grep -rn PADRAO CAMINHO`: mesma forma de saida do nosso grep
         // nativo (caminho:linha:texto), que agora respeita .gitignore.
-        ["grep", flags, padrao, caminho] if flags == &"-rn" || flags == &"-nr" => {
+        ["grep", flags, padrao, caminho] if (flags == &"-rn" || flags == &"-nr") && cwd == sandbox.root => {
             Some(grep_impl(sandbox, padrao, caminho))
         }
         _ => None,
     }
 }
 
-fn listar(sandbox: &Sandbox, dir: &str) -> Option<Result<String, Box<EvalAltResult>>> {
-    let alvo = sandbox.resolve(dir).ok()?;
+fn listar(sandbox: &Sandbox, cwd: &Path, dir: &str) -> Option<Result<String, Box<EvalAltResult>>> {
+    let alvo = sandbox.resolve_in(cwd, dir).ok()?;
     let entradas = fs::read_dir(alvo).ok()?;
     let mut nomes: Vec<String> = entradas
         .flatten()
@@ -1124,6 +1516,122 @@ fn tenta_pipeline(cmd: &str, sandbox: &Sandbox) -> Option<Result<String, Box<Eva
     Some(Ok(atual))
 }
 
+struct UnwrappedShell {
+    cwd: Option<std::path::PathBuf>,
+    envs: Vec<(String, String)>,
+    words: Vec<String>,
+    had_rtk: bool,
+}
+
+fn split_first_and_and(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double && b == b'&' && bytes[i + 1] == b'&' {
+            return Some((&s[..i], &s[i + 2..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_env_assign(tok: &str) -> Option<(&str, &str)> {
+    let (k, v) = tok.split_once('=')?;
+    let mut chars = k.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((k, v))
+}
+
+fn is_rtk_meta_subcommand(sub: &str) -> bool {
+    sub.starts_with('-')
+        || matches!(
+            sub,
+            "gain" | "discover" | "proxy" | "init" | "config" | "recall" | "cc-economics"
+        )
+}
+
+fn unwrap_shell_words(
+    mut words: Vec<String>,
+    cwd: Option<std::path::PathBuf>,
+) -> Option<UnwrappedShell> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut envs = Vec::new();
+    while words.len() > 1 {
+        if let Some((k, v)) = split_env_assign(&words[0]) {
+            envs.push((k.to_string(), v.to_string()));
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    let mut had_rtk = false;
+    if words.len() > 1 && words[0] == "rtk" && !is_rtk_meta_subcommand(&words[1]) {
+        words.remove(0);
+        had_rtk = true;
+    }
+    Some(UnwrappedShell { cwd, envs, words, had_rtk })
+}
+
+fn unwrap_shell_cmd(
+    cmd: &str,
+    sandbox: &Sandbox,
+    initial_cwd: Option<&Path>,
+) -> Option<UnwrappedShell> {
+    let mut rest = cmd.trim();
+    let mut cur_cwd: Option<std::path::PathBuf> = initial_cwd.map(Path::to_path_buf);
+
+    while rest.starts_with("cd ") || rest.starts_with("cd\t") {
+        let (left, right) = split_first_and_and(rest)?;
+        let cd_words = shell_words::split(left.trim()).ok()?;
+        if cd_words.len() != 2 || cd_words[0] != "cd" {
+            return None;
+        }
+        let dir = &cd_words[1];
+        if dir == "-" || dir.starts_with('-') || SHELL_METACHARS.iter().any(|c| dir.contains(*c)) {
+            return None;
+        }
+        let base = cur_cwd.as_deref().unwrap_or(&sandbox.root);
+        let resolved = sandbox.resolve_in(base, dir).ok()?;
+        if !resolved.is_dir() {
+            return None;
+        }
+        cur_cwd = Some(resolved);
+        rest = right.trim_start();
+    }
+
+    if rest.is_empty() || SHELL_METACHARS.iter().any(|c| rest.contains(*c)) {
+        return None;
+    }
+    let words = shell_words::split(rest).ok().filter(|w| !w.is_empty())?;
+    unwrap_shell_words(words, cur_cwd)
+}
+
 fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path>) -> Result<String, Box<EvalAltResult>> {
     let _em_voo = marca_em_voo("run_shell", cmd);
     conta_verbo(cmd);
@@ -1187,34 +1695,35 @@ fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path
         }
     }
 
-    let plain = if SHELL_METACHARS.iter().any(|c| cmd.contains(*c)) {
-        None
-    } else {
-        shell_words::split(cmd).ok().filter(|w| !w.is_empty())
-    };
-    let routed = plain.as_ref().is_some_and(|w| {
-        w.first().map(|first| RTK_WORTH_ROUTING.contains(&first.as_str())).unwrap_or(false)
-            && !grep_shape_rtk_would_passthrough(w)
-            && !saida_ja_e_minima(w)
-    });
+    let unwrapped = unwrap_shell_cmd(cmd, sandbox, cwd);
+    let effective_cwd: &Path = unwrapped
+        .as_ref()
+        .and_then(|u| u.cwd.as_deref())
+        .or(cwd)
+        .unwrap_or(&sandbox.root);
 
     // Antes de qualquer spawn: o comando trivial resolvido aqui dentro custa
     // 0,02ms contra 1,5-8,5ms de processo (#29). So a forma exata entra.
-    if let Some(words) = &plain {
-        if !sandbox.dry && cwd.is_none() {
-            if let Some(resultado) = try_comando_nativo(words, sandbox) {
+    if let Some(u) = &unwrapped {
+        if !sandbox.dry && u.envs.is_empty() && !u.had_rtk {
+            if let Some(resultado) = try_comando_nativo_in(&u.words, sandbox, effective_cwd) {
                 return resultado;
             }
         }
-    }
-
-    if routed && cwd.is_none() {
-        if let Some(words) = &plain {
-            if let Some(result) = try_in_process_filter(words, sandbox) {
-                return result;
-            }
+        if let Some(result) = try_in_process_filter_in(&u.words, sandbox, effective_cwd, &u.envs) {
+            return result;
         }
     }
+
+    let routed = unwrapped.as_ref().is_some_and(|u| {
+        (u.had_rtk
+            || u.words
+                .first()
+                .map(|first| RTK_WORTH_ROUTING.contains(&first.as_str()))
+                .unwrap_or(false))
+            && !grep_shape_rtk_would_passthrough(&u.words)
+            && !saida_ja_e_minima(&u.words)
+    });
 
     let t = sandbox.cmd_timeout;
     let base: &Path = cwd.unwrap_or(&sandbox.root);
@@ -1223,18 +1732,20 @@ fn run_shell_impl(sandbox: &Sandbox, cmd: &str, confirm: bool, cwd: Option<&Path
         c.arg("-c").arg(cmd).current_dir(base);
         exec_com_deadline(c, t, cmd)
     };
-    let output = match &plain {
-        Some(words) if routed => {
+    let output = match &unwrapped {
+        Some(u) if routed => {
             let mut c = Command::new("rtk");
-            c.args(words).current_dir(base);
+            c.args(&u.words).current_dir(effective_cwd);
+            for (k, v) in &u.envs { c.env(k, v); }
             match exec_com_deadline(c, t, cmd) {
             Ok(o) => Ok(o),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => sh_fallback(),
             Err(e) => Err(e),
         }}
-        Some(words) => {
-            let mut c = Command::new(&words[0]);
-            c.args(&words[1..]).current_dir(base);
+        Some(u) => {
+            let mut c = Command::new(&u.words[0]);
+            c.args(&u.words[1..]).current_dir(effective_cwd);
+            for (k, v) in &u.envs { c.env(k, v); }
             match exec_com_deadline(c, t, cmd) {
             Ok(o) => Ok(o),
             // NotFound covers shell builtins/functions (`command`, `type`,
@@ -1359,7 +1870,15 @@ pub fn exec_one(sandbox: &Sandbox, argv: &[String], confirm: bool) -> Result<(St
     // Um argumento só é uma LINHA de shell (pode ter pipe, redirect, `&&`);
     // dois ou mais já são argv e vão direto, sem shell no meio.
     let uma_linha = argv.len() == 1;
-    let precisa_shell = uma_linha && SHELL_METACHARS.iter().any(|c| argv[0].contains(*c));
+    let unwrapped = if uma_linha {
+        unwrap_shell_cmd(&argv[0], sandbox, None)
+    } else {
+        unwrap_shell_words(argv.to_vec(), None)
+    };
+    let effective_cwd: &Path = unwrapped
+        .as_ref()
+        .and_then(|u| u.cwd.as_deref())
+        .unwrap_or(&sandbox.root);
 
     // Os mesmos atalhos em processo que o caminho de script já tinha, e que
     // `exec` estava deixando na mesa. Aqui eles valem MAIS: no script o
@@ -1367,21 +1886,14 @@ pub fn exec_one(sandbox: &Sandbox, argv: &[String], confirm: bool) -> Result<(St
     // `codemode` deixa de ser mais caro que o shell pros comandos cobertos.
     // `run_shell` roteado paga codemode -> rtk -> alvo (três processos); o
     // filtro em processo derruba isso para um.
-    let atalho: Option<Result<String, Box<EvalAltResult>>> = if precisa_shell {
-        None
-    } else {
-        let palavras: Vec<String> = if uma_linha {
-            shell_words::split(&argv[0]).ok().unwrap_or_default()
-        } else {
-            argv.to_vec()
-        };
-        if palavras.is_empty() {
-            None
-        } else {
-            try_comando_nativo(&palavras, sandbox)
-                .or_else(|| try_in_process_filter(&palavras, sandbox))
+    let atalho: Option<Result<String, Box<EvalAltResult>>> = unwrapped.as_ref().and_then(|u| {
+        if u.envs.is_empty() && !u.had_rtk {
+            if let Some(res) = try_comando_nativo_in(&u.words, sandbox, effective_cwd) {
+                return Some(res);
+            }
         }
-    };
+        try_in_process_filter_in(&u.words, sandbox, effective_cwd, &u.envs)
+    });
     // Só o sucesso volta pelo atalho. Na falha ele cai pro spawn de verdade:
     // o erro do atalho é redigido pro caminho de script ("use run_shell_full()"),
     // e `exec` é o shell do host -- quem chama espera a saída do comando, não
@@ -1395,33 +1907,29 @@ pub fn exec_one(sandbox: &Sandbox, argv: &[String], confirm: bool) -> Result<(St
         c.arg("-c").arg(linha).current_dir(&sandbox.root);
         exec_com_deadline(c, t, linha)
     };
-    if precisa_shell {
-        let output = sh_fallback(&argv[0]).map_err(|e| format!("exec: {e}"))?;
-        return Ok(colhe(output));
-    }
-
-    let palavras: Vec<String> = if uma_linha {
-        shell_words::split(&argv[0]).map_err(|e| format!("exec: {e}"))?
-    } else {
-        argv.to_vec()
-    };
-    if palavras.is_empty() {
+    let Some(ref u) = unwrapped else {
+        if uma_linha {
+            let output = sh_fallback(&argv[0]).map_err(|e| format!("exec: {e}"))?;
+            return Ok(colhe(output));
+        }
         return Err("exec: comando vazio".into());
-    }
+    };
     // Mesma tabela que o `run_shell` usa: `exec` e o caminho de script
     // precisam concordar sobre o que vale filtrar, senão o mesmo comando
     // devolve tamanhos diferentes dependendo de quem chamou.
-    let routed = RTK_WORTH_ROUTING.contains(&palavras[0].as_str())
-        && !grep_shape_rtk_would_passthrough(&palavras)
-        && !saida_ja_e_minima(&palavras);
+    let routed = (u.had_rtk || RTK_WORTH_ROUTING.contains(&u.words[0].as_str()))
+        && !grep_shape_rtk_would_passthrough(&u.words)
+        && !saida_ja_e_minima(&u.words);
     let direto = || {
-        let mut c = Command::new(&palavras[0]);
-        c.args(&palavras[1..]).current_dir(&sandbox.root);
+        let mut c = Command::new(&u.words[0]);
+        c.args(&u.words[1..]).current_dir(effective_cwd);
+        for (k, v) in &u.envs { c.env(k, v); }
         exec_com_deadline(c, t, &linha)
     };
     let output = if routed {
         let mut c = Command::new("rtk");
-        c.args(&palavras).current_dir(&sandbox.root);
+        c.args(&u.words).current_dir(effective_cwd);
+        for (k, v) in &u.envs { c.env(k, v); }
         match exec_com_deadline(c, t, &linha) {
             Ok(o) => Ok(o),
             // rtk ausente não pode derrubar o shell do host.
@@ -2541,14 +3049,11 @@ mod tests {
 
     /// The precise regression check for the bug caught before it shipped:
     /// `git log` with a flag the in-process filter doesn't understand
-    /// (`--oneline`) must return `None` from the routing function itself --
-    /// not silently produce unfiltered output. `None` here is a contract
-    /// with the caller (`run_shell_impl`): it means "fall through to the
-    /// rtk-binary tier," never "give up on filtering entirely."
+    /// (`--graph`) must return `None` from the routing function itself.
     #[test]
     fn try_in_process_filter_falls_through_on_extra_git_log_flags() {
         let sb = sandbox();
-        let words = vec!["git".to_string(), "log".to_string(), "--oneline".to_string()];
+        let words = vec!["git".to_string(), "log".to_string(), "--graph".to_string()];
         assert!(try_in_process_filter(&words, &sb).is_none());
     }
 
@@ -2711,5 +3216,81 @@ mod tests {
         let sb = sandbox();
         let words = vec!["npx".to_string()];
         assert!(try_in_process_filter(&words, &sb).is_none());
+    }
+
+    #[test]
+    fn unwrap_shell_cmd_unwraps_cd_env_and_rtk() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sb = Sandbox::new(dir.path()).unwrap();
+
+        let u = unwrap_shell_cmd("cd sub && RUST_LOG=debug rtk cargo test --lib", &sb, None).unwrap();
+        assert_eq!(u.cwd.as_deref(), Some(sb.resolve("sub").unwrap().as_path()));
+        assert_eq!(u.envs, vec![("RUST_LOG".to_string(), "debug".to_string())]);
+        assert!(u.had_rtk);
+        assert_eq!(u.words, vec!["cargo", "test", "--lib"]);
+
+        // Does not unwrap actual pipelines or rtk meta-subcommands
+        assert!(unwrap_shell_cmd("cd sub && git status | head -5", &sb, None).is_none());
+        let g = unwrap_shell_cmd("rtk gain", &sb, None).unwrap();
+        assert!(!g.had_rtk);
+        assert_eq!(g.words, vec!["rtk", "gain"]);
+    }
+
+    #[test]
+    fn try_comando_nativo_handles_sed_head_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let sb = Sandbox::new(dir.path()).unwrap();
+
+        let sed = try_comando_nativo(
+            &["sed".into(), "-n".into(), "2,4p".into(), "f.txt".into()],
+            &sb,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sed, "l2\nl3\nl4\n");
+
+        let tail = try_comando_nativo(
+            &["tail".into(), "-n".into(), "2".into(), "f.txt".into()],
+            &sb,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tail, "l4\nl5\n");
+
+        let head = try_comando_nativo(
+            &["head".into(), "-2".into(), "f.txt".into()],
+            &sb,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(head, "l1\nl2\n");
+    }
+
+    #[test]
+    fn try_in_process_grep_groups_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "alpha\nneedle one\nneedle two\n").unwrap();
+        let sb = Sandbox::new(dir.path()).unwrap();
+
+        let out = try_in_process_filter(
+            &["grep".into(), "-rn".into(), "needle".into(), ".".into()],
+            &sb,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(out.contains("a.txt:"), "{out}");
+        assert!(out.contains("2: needle one"), "{out}");
+        assert!(out.contains("3: needle two"), "{out}");
+    }
+
+    #[test]
+    fn filter_cargo_build_output_strips_compiling_noise() {
+        let raw = "   Compiling foo v0.1.0\n   Checking bar v0.1.0\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n";
+        let out = filter_cargo_build_output(raw);
+        assert!(!out.contains("Compiling"));
+        assert!(out.contains("Finished"));
     }
 }

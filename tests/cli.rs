@@ -1381,6 +1381,32 @@ fn exec_avisa_quando_passa_de_max_context() {
         .stderr(predicates::str::contains("max-context"));
 }
 
+#[test]
+fn exec_corta_em_max_context_e_aponta_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.txt");
+    let mut content = String::new();
+    for i in 1..=300 {
+        content.push_str(&format!("line-{i:04}-payload\n"));
+    }
+    fs::write(&big, &content).unwrap();
+
+    let out = cmd()
+        .args(["exec", "--workdir"])
+        .arg(dir.path())
+        .args(["--max-context", "200", "--", "cat", "big.txt"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.len() <= 200, "stdout len {} > 200", stdout.len());
+    assert!(stdout.contains("line-0001-payload"));
+    assert!(stderr.contains("--max-context"));
+    assert!(stderr.contains("codemode-spill-"));
+    assert!(stderr.contains("line-0300-payload"));
+}
+
 // ---- multi-repo: raízes nomeadas e cwd por comando ----
 
 #[test]

@@ -219,6 +219,18 @@ pub fn log_path() -> Option<PathBuf> {
     home().map(|h| h.join("runs.jsonl"))
 }
 
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+fn rotate_if_needed(path: &std::path::Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if meta.len() < max_bytes {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    let archive = path.with_file_name(format!("{name}.1"));
+    let _ = std::fs::rename(path, archive);
+}
+
 /// Anexa a entrada. Silencioso em qualquer falha, por desenho.
 pub fn record(entry: &Entry) {
     if std::env::var("CODEMODE_NO_TELEMETRY").is_ok() {
@@ -229,6 +241,7 @@ pub fn record(entry: &Entry) {
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
+    rotate_if_needed(&path, MAX_LOG_BYTES);
     let Ok(line) = serde_json::to_string(entry) else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{line}");
@@ -261,5 +274,20 @@ mod testes_classificacao {
         let d = std::env::current_dir().unwrap();
         let s = d.join("nao-existe-mas-nao-e-tmp.rhai");
         assert_ne!(classify(d.to_str().unwrap(), Some(s.to_str().unwrap())), "bench");
+    }
+
+    #[test]
+    fn rotate_if_needed_arquiva_quando_passa_do_teto() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("runs.jsonl");
+        std::fs::write(&p, "x".repeat(50)).unwrap();
+        rotate_if_needed(&p, 100);
+        assert!(p.exists());
+        std::fs::write(&p, "x".repeat(120)).unwrap();
+        rotate_if_needed(&p, 100);
+        assert!(!p.exists());
+        let archive = d.path().join("runs.jsonl.1");
+        assert!(archive.exists());
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), 120);
     }
 }
