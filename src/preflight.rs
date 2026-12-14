@@ -121,9 +121,9 @@ pub const STDLIB: &[&str] =
     &["join", "lines", "trimmed", "replaced", "to_json", "from_json", "basename", "dirname"];
 
 pub const PRIMITIVES: &[&str] = &[
-    "read_file", "write_file", "write_file_force", "append_file", "edit_file", "run_shell",
-    "run_shell_full", "run_shell_confirmed", "grep", "glob", "http_get", "replace_all_in_glob",
-    "parallel_shell", "path_exists", "read_files",
+    "read_file", "read_file_opt", "write_file", "write_file_force", "append_file", "edit_file",
+    "run_shell", "run_shell_full", "run_shell_confirmed", "grep", "glob", "http_get",
+    "replace_all_in_glob", "parallel_shell", "path_exists", "read_files", "read_files_safe",
 ];
 
 /// Sugere o registrado mais parecido (distância de edição curta ou prefixo
@@ -314,10 +314,18 @@ pub fn shell_com_equivalente(source: &str) -> Vec<String> {
             // `cd algum/lugar && make`. Cada run_shell é um processo novo,
             // então o diretório não sobrevive à chamada -- e um `cd` que
             // erra derruba o script inteiro.
-            if comando.trim_start().starts_with("cd ") {
+            let trimmed = comando.trim_start();
+            if trimmed.starts_with("cd ") || trimmed.starts_with("cd\t") {
                 out.push(format!(
                     "linha {}: `cd` em run_shell não persiste -- cada chamada é um processo novo. \
                      Use run_shell(cmd, #{{cwd: \"@repo/sub\"}}) e declare a raiz com --root nome=/caminho",
+                    i + 1
+                ));
+                continue;
+            }
+            if trimmed.starts_with("rtk ") || trimmed.starts_with("rtk\t") {
+                out.push(format!(
+                    "linha {}: `rtk` em run_shell é redundante -- o codemode já filtra e roteia automaticamente; remova o prefixo `rtk`",
                     i + 1
                 ));
                 continue;
@@ -328,6 +336,18 @@ pub fn shell_com_equivalente(source: &str) -> Vec<String> {
                 continue;
             }
             let Some(primeira) = comando.split_whitespace().next() else { continue };
+            if primeira == "grep" {
+                let extra = if gatilho.starts_with("run_shell(\"") {
+                    " (ou run_shell_full() se 0 matches for esperado: run_shell falha com exit 1)"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "linha {}: `grep` em run_shell -- use grep(padrao, caminho) -- respeita .gitignore e é ~200x mais rápido{extra}",
+                    i + 1
+                ));
+                continue;
+            }
             if let Some((_, alternativa)) =
                 EQUIVALENTES.iter().find(|(nome, _)| *nome == primeira)
             {
@@ -566,6 +586,24 @@ mod testes {
             fora.is_empty(),
             "o engine registra nomes que o pré-voo não conhece -- some com a contagem \
              de primitivas e com o `check`: {fora:?}"
+        );
+    }
+
+    #[test]
+    fn shell_com_equivalente_avisa_cd_rtk_e_grep() {
+        let src = r#"
+let a = run_shell("cd sub && make");
+let b = run_shell("rtk cargo test");
+let c = run_shell("grep foo src/");
+"#;
+        let avisos = shell_com_equivalente(src);
+        assert!(avisos.iter().any(|w| w.contains("cwd:")), "{avisos:?}");
+        assert!(avisos.iter().any(|w| w.contains("remova o prefixo `rtk`")), "{avisos:?}");
+        assert!(
+            avisos
+                .iter()
+                .any(|w| w.contains("grep(padrao, caminho)") && w.contains("run_shell_full()")),
+            "{avisos:?}"
         );
     }
 }

@@ -1532,3 +1532,58 @@ fn parallel_shell_aceita_cwd_por_item_e_conta_por_comando() {
     assert_eq!(j["prim_total"], 2, "conta um por comando: {j}");
     assert_eq!(j["calls_avoided"], 1, "{j}");
 }
+
+#[test]
+fn erro_de_runtime_apos_primitiva_despeja_parcial_e_contexto_estruturado() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("s.rhai");
+    fs::write(
+        &script,
+        r#"write_file("out.txt", "ok");
+print("partial-before-crash");
+read_file("missing.txt");
+"#,
+    )
+    .unwrap();
+
+    let out = cmd()
+        .args(["run"])
+        .arg(&script)
+        .arg("--workdir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("partial-before-crash"), "stdout: {stdout}");
+    assert!(stderr.contains("failure context:"), "stderr: {stderr}");
+    assert!(stderr.contains("line=3"), "stderr: {stderr}");
+    assert!(stderr.contains("mutating=true"), "stderr: {stderr}");
+    assert!(stderr.contains("read_file"), "stderr: {stderr}");
+}
+
+#[test]
+fn read_file_opt_e_read_files_safe_nao_abortam_em_arquivo_ausente_ou_binario() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("ok.txt"), "hello").unwrap();
+    fs::write(dir.path().join("bin.dat"), [0xff_u8, 0x00, 0xfe]).unwrap();
+    let script = dir.path().join("s.rhai");
+    fs::write(
+        &script,
+        r#"let one = read_file_opt("missing.txt");
+let batch = read_files_safe(["ok.txt", "missing.txt", "bin.dat"]);
+print(one.ok.to_string() + "|" + batch["ok.txt"].content + "|" + batch["missing.txt"].ok.to_string() + "|" + batch["bin.dat"].ok.to_string());
+"#,
+    )
+    .unwrap();
+
+    cmd()
+        .args(["run"])
+        .arg(&script)
+        .arg("--workdir")
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("false|hello|false|false"));
+}
