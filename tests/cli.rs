@@ -1366,7 +1366,7 @@ fn exec_trunca_em_max_output() {
         .args(["--max-output", "40", "--", "sh", "-c", "printf 'x%.0s' $(seq 1 500)"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("truncada"));
+        .stderr(predicates::str::contains("cortada").and(predicates::str::contains("--max-output")));
 }
 
 #[test]
