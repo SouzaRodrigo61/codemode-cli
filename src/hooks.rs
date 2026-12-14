@@ -42,11 +42,6 @@ fn e_nosso_com(cmd: &str, marca: &str) -> bool {
     cmd.contains(marca) && cmd.contains("codemode")
 }
 
-#[cfg(test)]
-fn e_nosso(cmd: &str) -> bool {
-    e_nosso_com(cmd, MARCA)
-}
-
 fn grupos_mut<'a>(raiz: &'a mut Map<String, Value>, evento: &str) -> &'a mut Vec<Value> {
     raiz.entry("hooks")
         .or_insert_with(|| json!({}))
@@ -87,15 +82,6 @@ fn garante_com(
         "hooks": [{ "type": "command", "command": novo }]
     }));
     "ligado"
-}
-
-/// Escreve o comando no evento, substituindo o nosso se já existir.
-/// Reinstalar não duplica -- e, quando o chamador não passa `--wrap`,
-/// preserva a linha que já estava lá: quem encadeia outro roteador não
-/// perde o encadeamento por rodar o instalador de novo.
-#[cfg(test)]
-fn garante(raiz: &mut Map<String, Value>, evento: &str, novo: &str, sobrescreve: bool) -> &'static str {
-    garante_com(raiz, evento, novo, sobrescreve, MARCA, "Bash")
 }
 
 pub struct Plano {
